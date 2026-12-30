@@ -38,10 +38,14 @@ void wake_all(volatile u32* word) {
 
 struct PhysicalDeviceState {
     VkPhysicalDevice device = VK_NULL_HANDLE;
+    u32 host_api_version = VK_API_VERSION_1_0;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceFeatures features{};
+    u64 allowed_features_lo = 0;
     VkPhysicalDeviceMemoryProperties memory{};
     std::vector<VkQueueFamilyProperties> queues;
+    std::vector<VkExtensionProperties> host_device_exts;
+    std::vector<SurfaceFormatPayload> surface_formats;
 };
 
 struct LogicalDeviceState {
@@ -50,6 +54,7 @@ struct LogicalDeviceState {
     u32 queue_family = 0;
     u32 max_image_dim_2d = 4096;
     VkPhysicalDeviceMemoryProperties memory{};
+    std::vector<SurfaceFormatPayload> surface_formats;
 };
 
 struct SurfaceState {
@@ -370,24 +375,31 @@ struct VulkanDaemon final : ControlHandler, Backend {
     u32 next_mem_id = 1;
 
     bool init(bool probe) {
+        u32 host_api_version = VK_API_VERSION_1_0;
         if (auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
                 vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
-            if (enum_ver(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
+            if (enum_ver(&host_api_version) != VK_SUCCESS) host_api_version = VK_API_VERSION_1_0;
         }
-        u32 ext_count = 0;
-        if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count) {
-            instance_exts.resize(ext_count);
-            if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, instance_exts.data()) != VK_SUCCESS) {
-                instance_exts.clear();
-            } else {
-                instance_exts.resize(ext_count);
-            }
-        }
+        // Only advertise the Vulkan API version supported end-to-end by pntvk itself.
+        api_version = std::min(host_api_version, kMaxExposedApiVersion);
+
+        // Expose only instance extensions implemented end-to-end by pntvk (no host VK_KHR_android_surface leak).
+        instance_exts.clear();
+        auto add_inst_ext = [&](const char* name, u32 spec) {
+            VkExtensionProperties ep{};
+            std::strncpy(ep.extensionName, name, sizeof(ep.extensionName) - 1);
+            ep.specVersion = spec;
+            instance_exts.push_back(ep);
+        };
+        add_inst_ext("VK_KHR_surface", 25);
+        add_inst_ext("VK_KHR_win32_surface", 6);
+        add_inst_ext("VK_KHR_get_surface_capabilities2", 1);
+        add_inst_ext("VK_KHR_get_physical_device_properties2", 2);
 
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "PocketNT pntvk";
-        app.apiVersion = api_version;
+        app.apiVersion = host_api_version;
 
         VkInstanceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -413,7 +425,14 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = std::make_shared<PhysicalDeviceState>();
             st->device = pd;
             vkGetPhysicalDeviceProperties(pd, &st->props);
+            st->host_api_version = st->props.apiVersion;
             vkGetPhysicalDeviceFeatures(pd, &st->features);
+            const auto* fields = reinterpret_cast<const VkBool32*>(&st->features);
+            u64 host_feat_lo = 0;
+            for (u32 i = 0; i < 55; ++i) {
+                if (fields[i]) host_feat_lo |= (1ull << i);
+            }
+            st->allowed_features_lo = host_feat_lo & kSupportedFeaturesLo;
             vkGetPhysicalDeviceMemoryProperties(pd, &st->memory);
             u32 qn = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
@@ -422,16 +441,44 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, st->queues.data());
                 st->queues.resize(qn);
             }
+            u32 en = 0;
+            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &en, nullptr) == VK_SUCCESS && en) {
+                st->host_device_exts.resize(en);
+                if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &en, st->host_device_exts.data()) != VK_SUCCESS) {
+                    st->host_device_exts.clear();
+                } else {
+                    st->host_device_exts.resize(en);
+                }
+            }
+            // Only advertise swapchain formats genuinely supported by the host GPU for offscreen present.
+            const VkFormat kCandidates[] = {
+                VK_FORMAT_B8G8R8A8_UNORM,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_B8G8R8A8_SRGB,
+                VK_FORMAT_R8G8B8A8_SRGB,
+            };
+            const VkImageUsageFlags sw_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            for (VkFormat fmt : kCandidates) {
+                VkImageFormatProperties ifp{};
+                if (vkGetPhysicalDeviceImageFormatProperties(pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                             sw_usage, 0, &ifp) == VK_SUCCESS &&
+                    ifp.maxExtent.width >= 1 && ifp.maxExtent.height >= 1) {
+                    st->surface_formats.push_back({static_cast<u32>(fmt), 0u});  // VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+                }
+            }
             const u64 h = physicals.insert(std::move(st));
             if (h) physical_handles.push_back(h);
         }
 
         if (probe) {
             auto first = physicals.get(physical_handles[0]);
-            const u32 v = first ? first->props.apiVersion : api_version;
-            std::printf("gpu %s\nvulkan %u.%u.%u\ndevices %zu\nok\n",
+            const u32 hv = first ? first->host_api_version : host_api_version;
+            const u32 ev = std::min(hv, kMaxExposedApiVersion);
+            std::printf("gpu %s\nvulkan %u.%u.%u\nhost_vulkan %u.%u.%u\ndevices %zu\nok\n",
                         first ? first->props.deviceName : "unknown",
-                        VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v),
+                        VK_API_VERSION_MAJOR(ev), VK_API_VERSION_MINOR(ev), VK_API_VERSION_PATCH(ev),
+                        VK_API_VERSION_MAJOR(hv), VK_API_VERSION_MINOR(hv), VK_API_VERSION_PATCH(hv),
                         physical_handles.size());
         }
         return !physical_handles.empty();
@@ -471,6 +518,17 @@ struct VulkanDaemon final : ControlHandler, Backend {
             }
             return 0;
         }
+        case Op::EnumerateDeviceExtensions: {
+            auto st = physicals.get(read_handle(in, in_size));
+            if (!st) return -1;
+            // Expose only device extensions implemented end-to-end by pntvk.
+            ExtensionPropertyPayload sw{};
+            std::strncpy(sw.name, "VK_KHR_swapchain", sizeof(sw.name) - 1);
+            sw.spec_version = 70;
+            out.resize(sizeof(sw));
+            std::memcpy(out.data(), &sw, sizeof(sw));
+            return 0;
+        }
         case Op::EnumeratePhysicalDevices: {
             out.resize(physical_handles.size() * sizeof(u64));
             if (!physical_handles.empty()) {
@@ -482,7 +540,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = physicals.get(read_handle(in, in_size));
             if (!st) return -1;
             PhysicalDevicePropsPayload p{};
-            p.api_version = st->props.apiVersion;
+            p.api_version = std::min(st->props.apiVersion, kMaxExposedApiVersion);
             p.driver_version = st->props.driverVersion;
             p.vendor_id = st->props.vendorID;
             p.device_id = st->props.deviceID;
@@ -540,24 +598,123 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = physicals.get(read_handle(in, in_size));
             if (!st) return -1;
             PhysicalDeviceFeaturesPayload p{};
-            // Pack the 55 VkBool32 fields of VkPhysicalDeviceFeatures into 64 bits.
-            const auto* fields = reinterpret_cast<const VkBool32*>(&st->features);
-            for (u32 i = 0; i < 55; ++i) {
-                if (fields[i]) p.bitmask_lo |= (1ull << i);
+            p.bitmask_lo = st->allowed_features_lo;
+            p.bitmask_hi = 0;
+            out.resize(sizeof(p));
+            std::memcpy(out.data(), &p, sizeof(p));
+            return 0;
+        }
+        case Op::GetPhysicalDeviceFormatProperties: {
+            if (in_size < sizeof(FormatPropertiesReq)) return -1;
+            FormatPropertiesReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto st = physicals.get(req.physical_device);
+            if (!st) return -1;
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(st->device, static_cast<VkFormat>(req.format), &fp);
+            FormatPropertiesPayload p{};
+            p.linear_tiling_features = fp.linearTilingFeatures;
+            p.optimal_tiling_features = fp.optimalTilingFeatures;
+            p.buffer_features = fp.bufferFeatures;
+            out.resize(sizeof(p));
+            std::memcpy(out.data(), &p, sizeof(p));
+            return 0;
+        }
+        case Op::GetPhysicalDeviceImageFormatProperties: {
+            if (in_size < sizeof(ImageFormatPropertiesReq)) return -1;
+            ImageFormatPropertiesReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto st = physicals.get(req.physical_device);
+            if (!st) return -1;
+            VkImageFormatProperties ifp{};
+            const VkResult r = vkGetPhysicalDeviceImageFormatProperties(
+                st->device, static_cast<VkFormat>(req.format), static_cast<VkImageType>(req.type),
+                static_cast<VkImageTiling>(req.tiling), static_cast<VkImageUsageFlags>(req.usage),
+                static_cast<VkImageCreateFlags>(req.flags), &ifp);
+            ImageFormatPropertiesPayload p{};
+            p.vk_result = static_cast<i32>(r);
+            if (r == VK_SUCCESS) {
+                p.max_width = ifp.maxExtent.width;
+                p.max_height = ifp.maxExtent.height;
+                p.max_depth = ifp.maxExtent.depth;
+                p.max_mip_levels = ifp.maxMipLevels;
+                p.max_array_layers = ifp.maxArrayLayers;
+                p.sample_counts = ifp.sampleCounts;
+                p.max_resource_size = ifp.maxResourceSize;
             }
             out.resize(sizeof(p));
             std::memcpy(out.data(), &p, sizeof(p));
             return 0;
         }
+        case Op::GetPhysicalDeviceSurfaceSupport: {
+            if (in_size < sizeof(SurfaceSupportReq)) return -1;
+            SurfaceSupportReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto pd = physicals.get(req.physical_device);
+            auto surf = surfaces.get(req.surface);
+            if (!pd || !surf || req.queue_family_index >= pd->queues.size()) return -1;
+            const u32 supported = (pd->queues[req.queue_family_index].queueFlags & VK_QUEUE_GRAPHICS_BIT) ? 1u : 0u;
+            out.resize(sizeof(supported));
+            std::memcpy(out.data(), &supported, sizeof(supported));
+            return 0;
+        }
+        case Op::GetPhysicalDeviceSurfaceFormats: {
+            auto st = physicals.get(read_handle(in, in_size));
+            if (!st) return -1;
+            const size_t bytes = st->surface_formats.size() * sizeof(SurfaceFormatPayload);
+            out.resize(bytes);
+            if (bytes) std::memcpy(out.data(), st->surface_formats.data(), bytes);
+            return 0;
+        }
         case Op::CreateDevice: {
-            auto pd = physicals.get(read_handle(in, in_size));
-            if (!pd) return -1;
-            u32 qfam = 0;
-            for (u32 i = 0; i < pd->queues.size(); ++i) {
-                if (pd->queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-                    qfam = i;
-                    break;
+            if (in_size < sizeof(CreateDeviceReq)) return -1;
+            CreateDeviceReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            CreateDeviceReply rep{};
+            auto send_rep = [&]() -> i32 {
+                out.resize(sizeof(rep));
+                std::memcpy(out.data(), &rep, sizeof(rep));
+                return 0;
+            };
+            auto pd = physicals.get(req.physical_device);
+            if (!pd || pd->queues.empty()) {
+                rep.vk_result = VK_ERROR_INITIALIZATION_FAILED;
+                return send_rep();
+            }
+            if (req.ext_count > kMaxRequestedDeviceExtensions) {
+                rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+                return send_rep();
+            }
+            for (u32 i = 0; i < req.ext_count; ++i) {
+                const char* name = req.exts[i];
+                if (!std::memchr(name, '\0', kMaxNameBytes) || std::strcmp(name, "VK_KHR_swapchain") != 0) {
+                    rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+                    return send_rep();
                 }
+            }
+            u32 qfam = req.queue_family_index;
+            if (qfam >= pd->queues.size()) {
+                rep.vk_result = VK_ERROR_INITIALIZATION_FAILED;
+                return send_rep();
+            }
+            const u32 qcount = req.queue_count ? req.queue_count : 1u;
+            if (qcount != 1u || qcount > pd->queues[qfam].queueCount ||
+                !(pd->queues[qfam].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                return send_rep();
+            }
+            VkPhysicalDeviceFeatures enabled_features{};
+            const VkPhysicalDeviceFeatures* features_ptr = nullptr;
+            if (req.has_features) {
+                if (req.enabled_features_hi != 0 || (req.enabled_features_lo & ~pd->allowed_features_lo) != 0) {
+                    rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                    return send_rep();
+                }
+                auto* dst = reinterpret_cast<VkBool32*>(&enabled_features);
+                for (u32 i = 0; i < 55; ++i) {
+                    dst[i] = (req.enabled_features_lo & (1ull << i)) ? VK_TRUE : VK_FALSE;
+                }
+                features_ptr = &enabled_features;
             }
             const float prio = 1.0f;
             VkDeviceQueueCreateInfo qci{};
@@ -569,22 +726,30 @@ struct VulkanDaemon final : ControlHandler, Backend {
             dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
             dci.queueCreateInfoCount = 1;
             dci.pQueueCreateInfos = &qci;
+            dci.pEnabledFeatures = features_ptr;
             VkDevice dev = VK_NULL_HANDLE;
-            if (vkCreateDevice(pd->device, &dci, nullptr, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) return -1;
+            const VkResult vr = vkCreateDevice(pd->device, &dci, nullptr, &dev);
+            if (vr != VK_SUCCESS || dev == VK_NULL_HANDLE) {
+                rep.vk_result = vr != VK_SUCCESS ? static_cast<i32>(vr) : static_cast<i32>(VK_ERROR_INITIALIZATION_FAILED);
+                return send_rep();
+            }
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
             st->queue_family = qfam;
             st->max_image_dim_2d = pd->props.limits.maxImageDimension2D ? pd->props.limits.maxImageDimension2D : 4096u;
             st->memory = pd->memory;
+            st->surface_formats = pd->surface_formats;
             vkGetDeviceQueue(dev, qfam, 0, &st->queue);
             const u64 dh = devices.insert(std::move(st));
             if (!dh) {
                 vkDestroyDevice(dev, nullptr);
-                return -1;
+                rep.vk_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                return send_rep();
             }
-            out.resize(sizeof(u64));
-            std::memcpy(out.data(), &dh, sizeof(u64));
-            return 0;
+            rep.vk_result = VK_SUCCESS;
+            rep.queue_family_index = qfam;
+            rep.device = dh;
+            return send_rep();
         }
         case Op::DestroyDevice: {
             const u64 dh = read_handle(in, in_size);
@@ -1560,12 +1725,17 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (!req.width || !req.height || req.width > 8192 || req.height > 8192 ||
                 !req.image_count || req.image_count > kMaxSwapchainImages ||
                 !is_supported_swapchain_format(req.format) ||
+                (req.present_mode != 0u && req.present_mode != 2u) ||
+                req.image_usage == 0u || (req.image_usage & ~kSupportedSwapchainUsage) != 0u ||
                 static_cast<u64>(req.width) * req.height * 4ull > kMaxSwapchainFrameBytes)
                 return -1;
             auto dev = devices.get(req.device);
             auto surf = surfaces.get(req.surface);
             if (!dev || !surf) return -1;
             if (req.width > dev->max_image_dim_2d || req.height > dev->max_image_dim_2d) return -1;
+            const bool fmt_ok = std::any_of(dev->surface_formats.begin(), dev->surface_formats.end(),
+                                            [&](const SurfaceFormatPayload& sf) { return sf.format == req.format; });
+            if (!fmt_ok) return -1;
 
             auto sw = std::make_shared<SwapchainState>();
             sw->owner_device = req.device;
@@ -1605,8 +1775,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 ici.arrayLayers = 1;
                 ici.samples = VK_SAMPLE_COUNT_1_BIT;
                 ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-                ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                ici.usage = static_cast<VkImageUsageFlags>(req.image_usage) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
                 ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
                 VkImage img = VK_NULL_HANDLE;

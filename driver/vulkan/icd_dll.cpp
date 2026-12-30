@@ -39,8 +39,16 @@ constexpr VkResult VK_ERROR_OUT_OF_HOST_MEMORY = -1;
 constexpr VkResult VK_ERROR_INITIALIZATION_FAILED = -3;
 constexpr VkResult VK_ERROR_DEVICE_LOST = -4;
 constexpr VkResult VK_ERROR_MEMORY_MAP_FAILED = -5;
+constexpr VkResult VK_ERROR_LAYER_NOT_PRESENT = -6;
 constexpr VkResult VK_ERROR_EXTENSION_NOT_PRESENT = -7;
 constexpr VkResult VK_ERROR_FEATURE_NOT_PRESENT = -8;
+constexpr VkResult VK_ERROR_INCOMPATIBLE_DRIVER = -9;
+
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES = 49u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES = 51u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES = 53u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT = 1000286000u;
 
 constexpr uint32_t kIcdMagic = 0x01CDC0DEu;
 constexpr uint32_t kSupportedIcdVersion = 5;
@@ -57,6 +65,7 @@ struct DispatchableObject {
     uintptr_t loader_magic = kIcdMagic;
     uint64_t remote_handle = 0;
     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
+    uint32_t queue_family = 0;  // graphics/present queue family chosen at vkCreateDevice
     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
 };
 
@@ -217,10 +226,55 @@ VkResult VKAPI_CALL pnt_vkEnumerateInstanceExtensionProperties(const char* pLaye
     return copy < exts.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-VkResult VKAPI_CALL pnt_vkCreateInstance(const void*, const void*, VkInstance* pInstance) {
+struct VkApplicationInfoAbi {
+    uint32_t sType;
+    const void* pNext;
+    const char* pApplicationName;
+    uint32_t applicationVersion;
+    const char* pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+};
+
+struct VkInstanceCreateInfoAbi {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    const VkApplicationInfoAbi* pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+};
+
+VkResult VKAPI_CALL pnt_vkCreateInstance(const VkInstanceCreateInfoAbi* ci, const void*, VkInstance* pInstance) {
     if (!pInstance) return VK_ERROR_INITIALIZATION_FAILED;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci) {
+        if (ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
+        if (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion &&
+            (ci->pApplicationInfo->apiVersion >> 22) > 1u) {
+            return VK_ERROR_INCOMPATIBLE_DRIVER;
+        }
+        if (ci->enabledExtensionCount) {
+            if (!ci->ppEnabledExtensionNames) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            std::vector<pntvk::ExtensionPropertyPayload> avail;
+            if (!c->enumerate_instance_extensions(avail)) return VK_ERROR_DEVICE_LOST;
+            for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+                const char* req = ci->ppEnabledExtensionNames[i];
+                if (!req) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                bool found = false;
+                for (const auto& ep : avail) {
+                    if (std::strcmp(ep.name, req) == 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+        }
+    }
     auto* inst = new DispatchableObject{};
     inst->remote_handle = 1;
     *pInstance = inst;
@@ -344,19 +398,128 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice pd
     *pCount = copy;
 }
 
-VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const void*, const void*, VkInstance* pDevice) {
-    if (!pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+struct VkBaseInStructureAbi {
+    uint32_t sType;
+    const VkBaseInStructureAbi* pNext;
+};
+
+struct VkPhysicalDeviceFeatures2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkPhysicalDeviceFeatures features;
+};
+
+struct VkDeviceQueueCreateInfoAbi {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queueFamilyIndex;
+    uint32_t queueCount;
+    const float* pQueuePriorities;
+};
+
+struct VkDeviceCreateInfoAbi {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queueCreateInfoCount;
+    const VkDeviceQueueCreateInfoAbi* pQueueCreateInfos;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+    const VkPhysicalDeviceFeatures* pEnabledFeatures;
+};
+
+bool any_bool_set(const void* struct_ptr, uint32_t count) {
+    const auto* base = reinterpret_cast<const uint8_t*>(struct_ptr);
+    const size_t offset = sizeof(VkBaseInStructureAbi);
+    const auto* bools = reinterpret_cast<const VkBool32*>(base + offset);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (bools[i] != 0) return true;
+    }
+    return false;
+}
+
+VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
+    if (!pd || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
-    pntvk::u64 pd_handle = handle_of(pd);
-    pntvk::u64 dev_handle = 0;
-    pntvk::u32 written = 0;
-    if (!c->query(pntvk::Op::CreateDevice, &pd_handle, sizeof(pd_handle), &dev_handle, sizeof(dev_handle), &written) ||
-        written != sizeof(dev_handle) || !dev_handle) {
-        return VK_ERROR_INITIALIZATION_FAILED;
+    pntvk::CreateDeviceReq req{};
+    req.physical_device = handle_of(pd);
+    req.queue_count = 1;
+
+    if (ci) {
+        if (ci->queueCreateInfoCount != 1u || !ci->pQueueCreateInfos || !ci->pQueueCreateInfos[0].pQueuePriorities) {
+            return ci->queueCreateInfoCount > 1u ? VK_ERROR_FEATURE_NOT_PRESENT : VK_ERROR_INITIALIZATION_FAILED;
+        }
+        req.queue_family_index = ci->pQueueCreateInfos[0].queueFamilyIndex;
+        req.queue_count = ci->pQueueCreateInfos[0].queueCount;
+        if (!req.queue_count) return VK_ERROR_INITIALIZATION_FAILED;
+        if (req.queue_count > 1u) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+        if (ci->enabledExtensionCount > pntvk::kMaxRequestedDeviceExtensions ||
+            (ci->enabledExtensionCount && !ci->ppEnabledExtensionNames)) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        req.ext_count = ci->enabledExtensionCount;
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+            const char* name = ci->ppEnabledExtensionNames[i];
+            if (!name) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            const size_t len = std::strlen(name);
+            if (len == 0 || len >= pntvk::kMaxNameBytes) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            std::memcpy(req.exts[i], name, len + 1);
+        }
+
+        const VkPhysicalDeviceFeatures* feats = ci->pEnabledFeatures;
+        for (auto* p = reinterpret_cast<const VkBaseInStructureAbi*>(ci->pNext); p; p = p->pNext) {
+            switch (p->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+                if (ci->pEnabledFeatures) return VK_ERROR_INITIALIZATION_FAILED;
+                feats = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(p)->features;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+                if (any_bool_set(p, 12u)) return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+                if (any_bool_set(p, 47u)) return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                if (any_bool_set(p, 15u)) return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
+                if (any_bool_set(p, 3u)) return VK_ERROR_FEATURE_NOT_PRESENT;
+                break;
+            default:
+                break;
+            }
+        }
+        if (feats) {
+            req.has_features = 1;
+            for (uint32_t i = 0; i < 55u; ++i) {
+                if (feats->fields[i]) req.enabled_features_lo |= (1ull << i);
+            }
+        }
+    } else {
+        std::vector<pntvk::QueueFamilyPropsPayload> qf;
+        if (c->get_physical_device_queue_families(req.physical_device, qf)) {
+            for (uint32_t i = 0; i < qf.size(); ++i) {
+                if (qf[i].queue_flags & 0x1u) {  // VK_QUEUE_GRAPHICS_BIT
+                    req.queue_family_index = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    pntvk::CreateDeviceReply rep{};
+    if (!c->create_device(req, rep)) return VK_ERROR_DEVICE_LOST;
+    if (rep.vk_result != VK_SUCCESS || !rep.device) {
+        return rep.vk_result != VK_SUCCESS ? rep.vk_result : VK_ERROR_INITIALIZATION_FAILED;
     }
     auto* dev = new DispatchableObject{};
-    dev->remote_handle = dev_handle;
+    dev->remote_handle = rep.device;
+    dev->queue_family = rep.queue_family_index;
     *pDevice = dev;
     return VK_SUCCESS;
 }
@@ -740,16 +903,18 @@ VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
 }
 
 // A device has one queue here, which goes by the device's handle.
-void VKAPI_CALL pnt_vkGetDeviceQueue(VkInstance device, uint32_t, uint32_t, VkInstance* pQueue) {
+void VKAPI_CALL pnt_vkGetDeviceQueue(VkInstance device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkInstance* pQueue) {
     if (!pQueue) return;
     *pQueue = nullptr;
     if (!device) return;
+    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+    if (queueFamilyIndex != dev->queue_family || queueIndex != 0u) return;
     static std::mutex mu;
     std::lock_guard lk(mu);
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
     if (!dev->queue) {
         dev->queue = new DispatchableObject{};
         dev->queue->remote_handle = dev->remote_handle;
+        dev->queue->queue_family = dev->queue_family;
     }
     *pQueue = dev->queue;
 }
@@ -1369,10 +1534,26 @@ struct VkSurfaceFormatKHRAbi {
 };
 static_assert(sizeof(VkSurfaceFormatKHRAbi) == 8);
 
-VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice pd, uint32_t, uint64_t surface, uint32_t* pSupported) {
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice pd, uint32_t queueFamilyIndex,
+                                                            uint64_t surface, uint32_t* pSupported) {
     if (!pd || !surface || !pSupported) return VK_ERROR_INITIALIZATION_FAILED;
-    *pSupported = 1;  // VK_TRUE
+    *pSupported = 0;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    bool sup = false;
+    pntvk::SurfaceSupportReq req{handle_of(pd), surface, queueFamilyIndex, 0};
+    if (!c->get_physical_device_surface_support(req, sup)) return VK_ERROR_INITIALIZATION_FAILED;
+    *pSupported = sup ? 1u : 0u;
     return VK_SUCCESS;
+}
+
+VkBool32 VKAPI_CALL pnt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice pd, uint32_t queueFamilyIndex) {
+    if (!pd) return 0;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return 0;
+    std::vector<pntvk::QueueFamilyPropsPayload> qf;
+    if (!c->get_physical_device_queue_families(handle_of(pd), qf) || queueFamilyIndex >= qf.size()) return 0;
+    return (qf[queueFamilyIndex].queue_flags & 0x1u) ? 1u : 0u;  // VK_QUEUE_GRAPHICS_BIT
 }
 
 VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, uint64_t surface,
@@ -1423,26 +1604,28 @@ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevi
     pCaps->supportedTransforms = 1;      // VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
     pCaps->currentTransform = 1;         // VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
     pCaps->supportedCompositeAlpha = 1;  // VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
-    pCaps->supportedUsageFlags = 0x13;   // TRANSFER_SRC | TRANSFER_DST | COLOR_ATTACHMENT
+    pCaps->supportedUsageFlags = pntvk::kSupportedSwapchainUsage;
     return VK_SUCCESS;
 }
 
 VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd, uint64_t surface,
                                                              uint32_t* pCount, VkSurfaceFormatKHRAbi* pFormats) {
     if (!pd || !surface || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
-    static constexpr VkSurfaceFormatKHRAbi kFormats[] = {
-        {44, 0},  // VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
-        {37, 0},  // VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
-    };
-    constexpr uint32_t kTotal = sizeof(kFormats) / sizeof(kFormats[0]);
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    std::vector<pntvk::SurfaceFormatPayload> fmts;
+    if (!c->get_physical_device_surface_formats(handle_of(pd), fmts)) return VK_ERROR_DEVICE_LOST;
     if (!pFormats) {
-        *pCount = kTotal;
+        *pCount = static_cast<uint32_t>(fmts.size());
         return VK_SUCCESS;
     }
-    const uint32_t copy = std::min<uint32_t>(*pCount, kTotal);
-    for (uint32_t i = 0; i < copy; ++i) pFormats[i] = kFormats[i];
+    const uint32_t copy = std::min<uint32_t>(*pCount, static_cast<uint32_t>(fmts.size()));
+    for (uint32_t i = 0; i < copy; ++i) {
+        pFormats[i].format = fmts[i].format;
+        pFormats[i].colorSpace = fmts[i].color_space;
+    }
     *pCount = copy;
-    return copy < kTotal ? VK_INCOMPLETE : VK_SUCCESS;
+    return copy < fmts.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice pd, uint64_t surface,
@@ -1495,16 +1678,22 @@ void VKAPI_CALL pnt_vkDestroySurfaceKHR(VkInstance instance, uint64_t surface, c
 
 VkResult VKAPI_CALL pnt_vkCreateSwapchainKHR(VkInstance device, const VkSwapchainCreateInfoKHRAbi* ci,
                                              const void*, uint64_t* pSwapchain) {
-    if (!device || !ci || !pSwapchain || !ci->surface || !ci->imageExtent.width || !ci->imageExtent.height ||
-        ci->imageArrayLayers > 1)
+    if (!device || !ci || !pSwapchain || !ci->surface || !ci->imageExtent.width || !ci->imageExtent.height)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci->imageArrayLayers != 1u || ci->imageColorSpace != 0u ||
+        ci->preTransform != 1u || ci->compositeAlpha != 1u ||
+        (ci->presentMode != 0u && ci->presentMode != 2u) ||
+        ci->imageUsage == 0u || (ci->imageUsage & ~pntvk::kSupportedSwapchainUsage) != 0u ||
+        ci->minImageCount < 2u || ci->minImageCount > pntvk::kMaxSwapchainImages) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (ci->imageSharingMode != 0u) return VK_ERROR_FEATURE_NOT_PRESENT;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    const uint32_t count = std::clamp<uint32_t>(ci->minImageCount ? ci->minImageCount : 2u, 1u, pntvk::kMaxSwapchainImages);
     pntvk::CreateSwapchainReq req{
         dev->remote_handle, ci->surface, ci->imageExtent.width, ci->imageExtent.height,
-        ci->imageFormat, count, ci->presentMode, 0};
+        ci->imageFormat, ci->minImageCount, ci->presentMode, ci->imageUsage};
     pntvk::u64 h = 0;
     if (!c->create_swapchain(req, h)) return VK_ERROR_INITIALIZATION_FAILED;
     *pSwapchain = h;
@@ -1901,21 +2090,110 @@ PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance, const char* pN
     return lookup_proc(pName);
 }
 
-void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, uint32_t, void* pFormatProperties) {
-    if (pFormatProperties) std::memset(pFormatProperties, 0, 12);
+struct VkFormatPropertiesAbi {
+    VkFlags linearTilingFeatures;
+    VkFlags optimalTilingFeatures;
+    VkFlags bufferFeatures;
+};
+static_assert(sizeof(VkFormatPropertiesAbi) == 12);
+
+struct VkImageFormatPropertiesAbi {
+    VkExtent3D maxExtent;
+    uint32_t maxMipLevels;
+    uint32_t maxArrayLayers;
+    VkFlags sampleCounts;
+    VkDeviceSize maxResourceSize;
+};
+static_assert(sizeof(VkImageFormatPropertiesAbi) == 32);
+
+struct VkFormatProperties2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkFormatPropertiesAbi formatProperties;
+};
+
+struct VkPhysicalDeviceImageFormatInfo2Abi {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t format;
+    uint32_t type;
+    uint32_t tiling;
+    VkFlags usage;
+    VkFlags flags;
+};
+
+struct VkImageFormatProperties2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkImageFormatPropertiesAbi imageFormatProperties;
+};
+
+struct VkPhysicalDeviceProperties2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkPhysicalDeviceProperties properties;
+};
+
+struct VkPhysicalDeviceMemoryProperties2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkPhysicalDeviceMemoryProperties memoryProperties;
+};
+
+struct VkQueueFamilyProperties2Abi {
+    uint32_t sType;
+    void* pNext;
+    VkQueueFamilyProperties queueFamilyProperties;
+};
+
+struct VkPhysicalDeviceSurfaceInfo2KHRAbi {
+    uint32_t sType;
+    const void* pNext;
+    uint64_t surface;
+};
+
+struct VkSurfaceCapabilities2KHRAbi {
+    uint32_t sType;
+    void* pNext;
+    VkSurfaceCapabilitiesKHRAbi surfaceCapabilities;
+};
+
+struct VkSurfaceFormat2KHRAbi {
+    uint32_t sType;
+    void* pNext;
+    VkSurfaceFormatKHRAbi surfaceFormat;
+};
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, uint32_t format,
+                                                      VkFormatPropertiesAbi* pFormatProperties) {
+    if (!pFormatProperties) return;
+    std::memset(pFormatProperties, 0, sizeof(*pFormatProperties));
+    if (!pd) return;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return;
+    pntvk::FormatPropertiesPayload p{};
+    if (!c->get_physical_device_format_properties(handle_of(pd), format, p)) return;
+    pFormatProperties->linearTilingFeatures = p.linear_tiling_features;
+    pFormatProperties->optimalTilingFeatures = p.optimal_tiling_features;
+    pFormatProperties->bufferFeatures = p.buffer_features;
 }
 
-VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice, uint32_t, uint32_t, uint32_t,
-                                                                 VkFlags, VkFlags, void* pImageFormatProperties) {
-    if (pImageFormatProperties) {
-        std::memset(pImageFormatProperties, 0, 32);
-        auto* p = reinterpret_cast<uint32_t*>(pImageFormatProperties);
-        p[0] = p[1] = 4096;  // maxExtent.width, height
-        p[2] = 256;          // maxExtent.depth
-        p[3] = 13;           // maxMipLevels
-        p[4] = 256;          // maxArrayLayers
-        p[5] = 1;            // sampleCounts = VK_SAMPLE_COUNT_1_BIT
-    }
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, uint32_t format, uint32_t type,
+                                                                 uint32_t tiling, VkFlags usage, VkFlags flags,
+                                                                 VkImageFormatPropertiesAbi* pImageFormatProperties) {
+    if (!pd || !pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
+    std::memset(pImageFormatProperties, 0, sizeof(*pImageFormatProperties));
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    pntvk::ImageFormatPropertiesReq req{handle_of(pd), format, type, tiling, usage, flags, 0};
+    pntvk::ImageFormatPropertiesPayload p{};
+    if (!c->get_physical_device_image_format_properties(req, p)) return VK_ERROR_DEVICE_LOST;
+    if (p.vk_result != VK_SUCCESS) return p.vk_result;
+    pImageFormatProperties->maxExtent = {p.max_width, p.max_height, p.max_depth};
+    pImageFormatProperties->maxMipLevels = p.max_mip_levels;
+    pImageFormatProperties->maxArrayLayers = p.max_array_layers;
+    pImageFormatProperties->sampleCounts = p.sample_counts;
+    pImageFormatProperties->maxResourceSize = p.max_resource_size;
     return VK_SUCCESS;
 }
 
@@ -1924,10 +2202,101 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDev
     if (pPropertyCount) *pPropertyCount = 0;
 }
 
-VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* pLayerName, uint32_t* pCount,
-                                                             VkExtensionProperties*) {
+void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2Abi* pProps) {
+    if (!pProps) return;
+    pnt_vkGetPhysicalDeviceProperties(pd, &pProps->properties);
+}
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* pFeatures) {
+    if (!pFeatures) return;
+    pnt_vkGetPhysicalDeviceFeatures(pd, &pFeatures->features);
+}
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2Abi* pMem) {
+    if (!pMem) return;
+    pnt_vkGetPhysicalDeviceMemoryProperties(pd, &pMem->memoryProperties);
+}
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice pd, uint32_t* pCount,
+                                                              VkQueueFamilyProperties2Abi* pProps) {
+    if (!pCount) return;
+    if (!pProps) {
+        pnt_vkGetPhysicalDeviceQueueFamilyProperties(pd, pCount, nullptr);
+        return;
+    }
+    std::vector<VkQueueFamilyProperties> tmp(*pCount);
+    uint32_t n = *pCount;
+    pnt_vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, tmp.data());
+    for (uint32_t i = 0; i < n; ++i) pProps[i].queueFamilyProperties = tmp[i];
+    *pCount = n;
+}
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, uint32_t format,
+                                                       VkFormatProperties2Abi* pFormatProperties) {
+    if (!pFormatProperties) return;
+    pnt_vkGetPhysicalDeviceFormatProperties(pd, format, &pFormatProperties->formatProperties);
+}
+
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd,
+                                                                  const VkPhysicalDeviceImageFormatInfo2Abi* pInfo,
+                                                                  VkImageFormatProperties2Abi* pProps) {
+    if (!pInfo || !pProps) return VK_ERROR_INITIALIZATION_FAILED;
+    return pnt_vkGetPhysicalDeviceImageFormatProperties(pd, pInfo->format, pInfo->type, pInfo->tiling,
+                                                        pInfo->usage, pInfo->flags, &pProps->imageFormatProperties);
+}
+
+void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice, const void*,
+                                                                    uint32_t* pPropertyCount, void*) {
+    if (pPropertyCount) *pPropertyCount = 0;
+}
+
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd,
+                                                                   const VkPhysicalDeviceSurfaceInfo2KHRAbi* pInfo,
+                                                                   VkSurfaceCapabilities2KHRAbi* pCaps) {
+    if (!pd || !pInfo || !pCaps) return VK_ERROR_INITIALIZATION_FAILED;
+    return pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, pInfo->surface, &pCaps->surfaceCapabilities);
+}
+
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd,
+                                                              const VkPhysicalDeviceSurfaceInfo2KHRAbi* pInfo,
+                                                              uint32_t* pCount, VkSurfaceFormat2KHRAbi* pFormats) {
+    if (!pd || !pInfo || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pFormats) return pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, pInfo->surface, pCount, nullptr);
+    std::vector<VkSurfaceFormatKHRAbi> tmp(*pCount);
+    uint32_t n = *pCount;
+    const VkResult r = pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, pInfo->surface, &n, tmp.data());
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+        for (uint32_t i = 0; i < n; ++i) pFormats[i].surfaceFormat = tmp[i];
+        *pCount = n;
+    }
+    return r;
+}
+
+VkResult VKAPI_CALL pnt_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* pLayerName,
+                                                             uint32_t* pCount, VkExtensionProperties* pProps) {
     if (pLayerName) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    if (pCount) *pCount = 0;
+    if (!pd || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    std::vector<pntvk::ExtensionPropertyPayload> exts;
+    if (!c->enumerate_device_extensions(handle_of(pd), exts)) return VK_ERROR_DEVICE_LOST;
+    if (!pProps) {
+        *pCount = static_cast<uint32_t>(exts.size());
+        return VK_SUCCESS;
+    }
+    const uint32_t copy = std::min<uint32_t>(*pCount, static_cast<uint32_t>(exts.size()));
+    for (uint32_t i = 0; i < copy; ++i) {
+        std::memset(&pProps[i], 0, sizeof(VkExtensionProperties));
+        std::strncpy(pProps[i].extensionName, exts[i].name, sizeof(pProps[i].extensionName) - 1);
+        pProps[i].specVersion = exts[i].spec_version;
+    }
+    *pCount = copy;
+    return copy < exts.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL pnt_vkEnumerateInstanceLayerProperties(uint32_t* pCount, void*) {
+    if (!pCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pCount = 0;
     return VK_SUCCESS;
 }
 
@@ -1948,6 +2317,8 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetInstanceProcAddr);
     if (std::strcmp(name, "vkEnumerateInstanceVersion") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceVersion);
+    if (std::strcmp(name, "vkEnumerateInstanceLayerProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceLayerProperties);
     if (std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateInstanceExtensionProperties);
     if (std::strcmp(name, "vkCreateInstance") == 0)
@@ -1976,6 +2347,27 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceImageFormatProperties);
     if (std::strcmp(name, "vkGetPhysicalDeviceSparseImageFormatProperties") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSparseImageFormatProperties);
+    if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceProperties2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFeatures2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceMemoryProperties2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceQueueFamilyProperties2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceFormatProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceFormatProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceFormatProperties2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceImageFormatProperties2);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSparseImageFormatProperties2") == 0 ||
+        std::strcmp(name, "vkGetPhysicalDeviceSparseImageFormatProperties2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSparseImageFormatProperties2);
     if (std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkEnumerateDeviceExtensionProperties);
     if (std::strcmp(name, "vkEnumerateDeviceLayerProperties") == 0)
@@ -2094,6 +2486,12 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceFormatsKHR);
     if (std::strcmp(name, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfacePresentModesKHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceCapabilities2KHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceFormats2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceFormats2KHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceWin32PresentationSupportKHR);
     if (std::strcmp(name, "vkCreateWin32SurfaceKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateWin32SurfaceKHR);
     if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)

@@ -1,7 +1,7 @@
 extent 320x240: 1
 reject layers>1: 1
 swapchain init: 0
-reject destroy sw img: 1
+swapchain img kept: 1
 reject multi-wait-sem: 1
 multiframe reuse: 0
 abandoned cb safe: 0

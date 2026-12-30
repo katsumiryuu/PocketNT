@@ -30,14 +30,21 @@ public:
     // Synchronous control-socket query forwarded by the kernel to the pntvk daemon.
     bool query(Op op, const void* in, u32 in_size, void* out, u32 out_size, u32* bytes_written = nullptr);
 
-    // Typed Phase 1 discovery helpers matching driver/vulkan/main.cpp.
+    // Typed discovery helpers matching driver/vulkan/main.cpp.
     bool get_instance_version(u32& out_version);
     bool enumerate_instance_extensions(std::vector<ExtensionPropertyPayload>& out_exts);
+    bool enumerate_device_extensions(u64 physical_device, std::vector<ExtensionPropertyPayload>& out_exts);
     bool enumerate_physical_devices(std::vector<u64>& out_handles);
     bool get_physical_device_properties(u64 device, PhysicalDevicePropsPayload& out_props);
     bool get_physical_device_queue_families(u64 device, std::vector<QueueFamilyPropsPayload>& out_queues);
     bool get_physical_device_memory_properties(u64 device, MemoryPropertiesPayload& out_memory);
     bool get_physical_device_features(u64 device, PhysicalDeviceFeaturesPayload& out_features);
+    bool get_physical_device_format_properties(u64 device, u32 format, FormatPropertiesPayload& out_props);
+    bool get_physical_device_image_format_properties(const ImageFormatPropertiesReq& req,
+                                                     ImageFormatPropertiesPayload& out_props);
+    bool get_physical_device_surface_support(const SurfaceSupportReq& req, bool& out_supported);
+    bool get_physical_device_surface_formats(u64 physical_device, std::vector<SurfaceFormatPayload>& out_formats);
+    bool create_device(const CreateDeviceReq& req, CreateDeviceReply& out_reply);
     bool run_triangle_test(u64 physical_device, TriangleTestPayload& out_result);
 
     // Real Vulkan resource lifecycle helpers forwarded to the pntvk daemon.

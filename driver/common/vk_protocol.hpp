@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 2;
+constexpr u32 kProtocolVersion = 3;
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
@@ -201,6 +201,12 @@ enum class Op : u32 {
     CmdBindDescriptorSets = 83,
     CmdCopyBufferToImage = 84,
     CmdImageMemoryBarrier = 85,
+    // Phase 1C: accurate discovery, format queries, and surface capabilities.
+    EnumerateDeviceExtensions = 87,
+    GetPhysicalDeviceFormatProperties = 88,
+    GetPhysicalDeviceImageFormatProperties = 89,
+    GetPhysicalDeviceSurfaceFormats = 90,
+    GetPhysicalDeviceSurfaceSupport = 91,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -654,7 +660,7 @@ struct CreateSwapchainReq {
     u32 format;
     u32 image_count;
     u32 present_mode;
-    u32 reserved;
+    u32 image_usage;
 };
 static_assert(sizeof(CreateSwapchainReq) == 40);
 
@@ -928,7 +934,12 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::UpdateDescriptorSet:
     case Op::CmdBindDescriptorSets:
     case Op::CmdCopyBufferToImage:
-    case Op::CmdImageMemoryBarrier: return sizeof(HandleCmd);
+    case Op::CmdImageMemoryBarrier:
+    case Op::EnumerateDeviceExtensions:
+    case Op::GetPhysicalDeviceFormatProperties:
+    case Op::GetPhysicalDeviceImageFormatProperties:
+    case Op::GetPhysicalDeviceSurfaceFormats:
+    case Op::GetPhysicalDeviceSurfaceSupport: return sizeof(HandleCmd);
     case Op::AllocateMemory: return sizeof(AllocateMemoryCmd);
     case Op::CreateBuffer: return sizeof(CreateBufferCmd);
     case Op::CreateImage: return sizeof(CreateImageCmd);
@@ -1015,5 +1026,117 @@ struct PhysicalDeviceFeaturesPayload {
     u64 bitmask_hi;
 };
 static_assert(sizeof(PhysicalDeviceFeaturesPayload) == 16);
+
+// Phase 1C single-source-of-truth compatibility limits and payloads.
+// Only expose API version, extensions, and features supported end-to-end by pntvk.
+constexpr u32 kMaxExposedApiVersion = (1u << 22);  // Vulkan 1.0.0
+constexpr u32 kSupportedSwapchainUsage = 0x13u;    // TRANSFER_SRC | TRANSFER_DST | COLOR_ATTACHMENT
+constexpr u32 kMaxRequestedDeviceExtensions = 16;
+
+// Vulkan 1.0 VkPhysicalDeviceFeatures indices (0..54) supported end-to-end by pntvk when the host GPU supports them.
+// Excluded (not yet implemented in bridge/pipeline): independentBlend(3), geometryShader(4), tessellationShader(5),
+// sampleRateShading(6), dualSrcBlend(7), logicOp(8), multiDrawIndirect(9), drawIndirectFirstInstance(10),
+// depthClamp(11), depthBiasClamp(12), fillModeNonSolid(13), depthBounds(14), alphaToOne(17), multiViewport(18),
+// occlusionQueryPrecise(23), pipelineStatisticsQuery(24), shaderTessellationAndGeometryPointSize(27),
+// shaderStorageImageMultisample(30), shaderResourceResidency(42), sparse*(44..52), variableMultisampleRate(53),
+// inheritedQueries(54).
+constexpr u64 kSupportedFeaturesLo =
+    (1ull << 0) |   // robustBufferAccess
+    (1ull << 1) |   // fullDrawIndexUint32
+    (1ull << 2) |   // imageCubeArray
+    (1ull << 15) |  // wideLines
+    (1ull << 16) |  // largePoints
+    (1ull << 19) |  // samplerAnisotropy
+    (1ull << 20) |  // textureCompressionETC2
+    (1ull << 21) |  // textureCompressionASTC_LDR
+    (1ull << 22) |  // textureCompressionBC
+    (1ull << 25) |  // vertexPipelineStoresAndAtomics
+    (1ull << 26) |  // fragmentStoresAndAtomics
+    (1ull << 28) |  // shaderImageGatherExtended
+    (1ull << 29) |  // shaderStorageImageExtendedFormats
+    (1ull << 31) |  // shaderStorageImageReadWithoutFormat
+    (1ull << 32) |  // shaderStorageImageWriteWithoutFormat
+    (1ull << 33) |  // shaderUniformBufferArrayDynamicIndexing
+    (1ull << 34) |  // shaderSampledImageArrayDynamicIndexing
+    (1ull << 35) |  // shaderStorageBufferArrayDynamicIndexing
+    (1ull << 36) |  // shaderStorageImageArrayDynamicIndexing
+    (1ull << 37) |  // shaderClipDistance
+    (1ull << 38) |  // shaderCullDistance
+    (1ull << 39) |  // shaderFloat64
+    (1ull << 40) |  // shaderInt64
+    (1ull << 41) |  // shaderInt16
+    (1ull << 43);   // shaderResourceMinLod
+
+struct FormatPropertiesReq {
+    u64 physical_device;
+    u32 format;
+    u32 reserved;
+};
+static_assert(sizeof(FormatPropertiesReq) == 16);
+
+struct FormatPropertiesPayload {
+    u32 linear_tiling_features;
+    u32 optimal_tiling_features;
+    u32 buffer_features;
+    u32 reserved;
+};
+static_assert(sizeof(FormatPropertiesPayload) == 16);
+
+struct ImageFormatPropertiesReq {
+    u64 physical_device;
+    u32 format;
+    u32 type;
+    u32 tiling;
+    u32 usage;
+    u32 flags;
+    u32 reserved;
+};
+static_assert(sizeof(ImageFormatPropertiesReq) == 32);
+
+struct ImageFormatPropertiesPayload {
+    i32 vk_result;
+    u32 max_width;
+    u32 max_height;
+    u32 max_depth;
+    u32 max_mip_levels;
+    u32 max_array_layers;
+    u32 sample_counts;
+    u32 reserved;
+    u64 max_resource_size;
+};
+static_assert(sizeof(ImageFormatPropertiesPayload) == 40);
+
+struct SurfaceSupportReq {
+    u64 physical_device;
+    u64 surface;
+    u32 queue_family_index;
+    u32 reserved;
+};
+static_assert(sizeof(SurfaceSupportReq) == 24);
+
+struct SurfaceFormatPayload {
+    u32 format;
+    u32 color_space;
+};
+static_assert(sizeof(SurfaceFormatPayload) == 8);
+
+struct CreateDeviceReq {
+    u64 physical_device;
+    u32 queue_family_index;
+    u32 queue_count;
+    u32 has_features;
+    u32 ext_count;
+    u64 enabled_features_lo;
+    u64 enabled_features_hi;
+    char exts[kMaxRequestedDeviceExtensions][kMaxNameBytes];
+};
+static_assert(sizeof(CreateDeviceReq) == 40 + kMaxRequestedDeviceExtensions * kMaxNameBytes);
+
+struct CreateDeviceReply {
+    i32 vk_result;
+    u32 queue_family_index;
+    u64 device;
+};
+static_assert(sizeof(CreateDeviceReply) == 16);
 
 }  // namespace pntvk

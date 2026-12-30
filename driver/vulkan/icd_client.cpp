@@ -107,6 +107,71 @@ bool IcdClient::get_physical_device_features(u64 device, PhysicalDeviceFeaturesP
     return query(Op::GetPhysicalDeviceFeatures, &device, sizeof(device), &out_features, sizeof(out_features), &written) && written == sizeof(out_features);
 }
 
+bool IcdClient::enumerate_device_extensions(u64 physical_device, std::vector<ExtensionPropertyPayload>& out_exts) {
+    out_exts.clear();
+    if (!physical_device) return false;
+    const u32 max_items = kMaxQueryBytes / sizeof(ExtensionPropertyPayload);
+    std::vector<ExtensionPropertyPayload> buf(max_items);
+    u32 written = 0;
+    if (!query(Op::EnumerateDeviceExtensions, &physical_device, sizeof(physical_device),
+               buf.data(), static_cast<u32>(buf.size() * sizeof(ExtensionPropertyPayload)), &written))
+        return false;
+    buf.resize(written / sizeof(ExtensionPropertyPayload));
+    out_exts = std::move(buf);
+    return true;
+}
+
+bool IcdClient::get_physical_device_format_properties(u64 device, u32 format, FormatPropertiesPayload& out_props) {
+    out_props = FormatPropertiesPayload{};
+    if (!device) return false;
+    FormatPropertiesReq req{device, format, 0};
+    u32 written = 0;
+    return query(Op::GetPhysicalDeviceFormatProperties, &req, sizeof(req), &out_props, sizeof(out_props), &written) &&
+           written == sizeof(out_props);
+}
+
+bool IcdClient::get_physical_device_image_format_properties(const ImageFormatPropertiesReq& req,
+                                                            ImageFormatPropertiesPayload& out_props) {
+    out_props = ImageFormatPropertiesPayload{};
+    if (!req.physical_device) return false;
+    u32 written = 0;
+    return query(Op::GetPhysicalDeviceImageFormatProperties, &req, sizeof(req), &out_props, sizeof(out_props), &written) &&
+           written == sizeof(out_props);
+}
+
+bool IcdClient::get_physical_device_surface_support(const SurfaceSupportReq& req, bool& out_supported) {
+    out_supported = false;
+    if (!req.physical_device || !req.surface) return false;
+    u32 sup = 0;
+    u32 written = 0;
+    if (!query(Op::GetPhysicalDeviceSurfaceSupport, &req, sizeof(req), &sup, sizeof(sup), &written) ||
+        written != sizeof(sup))
+        return false;
+    out_supported = (sup != 0);
+    return true;
+}
+
+bool IcdClient::get_physical_device_surface_formats(u64 physical_device, std::vector<SurfaceFormatPayload>& out_formats) {
+    out_formats.clear();
+    if (!physical_device) return false;
+    std::vector<SurfaceFormatPayload> buf(16);
+    u32 written = 0;
+    if (!query(Op::GetPhysicalDeviceSurfaceFormats, &physical_device, sizeof(physical_device),
+               buf.data(), static_cast<u32>(buf.size() * sizeof(SurfaceFormatPayload)), &written))
+        return false;
+    buf.resize(written / sizeof(SurfaceFormatPayload));
+    out_formats = std::move(buf);
+    return true;
+}
+
+bool IcdClient::create_device(const CreateDeviceReq& req, CreateDeviceReply& out_reply) {
+    out_reply = CreateDeviceReply{};
+    if (!req.physical_device || req.ext_count > kMaxRequestedDeviceExtensions) return false;
+    u32 written = 0;
+    return query(Op::CreateDevice, &req, sizeof(req), &out_reply, sizeof(out_reply), &written) &&
+           written == sizeof(out_reply);
+}
+
 bool IcdClient::run_triangle_test(u64 physical_device, TriangleTestPayload& out_result) {
     out_result = TriangleTestPayload{};
     u32 written = 0;
