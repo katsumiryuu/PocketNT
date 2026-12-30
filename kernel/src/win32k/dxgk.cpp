@@ -3,6 +3,7 @@
 // user-mode half, d3d10warp.dll, draws with the CPU, so what is left for the kernel is
 // bookkeeping of memory and synchronization. The phone's GPU is a second one (gpu.cpp).
 #include <algorithm>
+#include <atomic>
 #include <unistd.h>
 
 #include <array>
@@ -789,7 +790,20 @@ static NTSTATUS present_composed(u64 p, u32 flags, const std::shared_ptr<Object>
         }
     }
     f->opaque = a.format == 88;
-    if (!show_frame(*gp<u64>(p + 0x180), f)) return st::INVALID_HANDLE;
+    const u64 surface = *gp<u64>(p + 0x180);
+    static std::atomic<u32> s_composed_log{0}, s_composed_err{0};
+    if (!show_frame(surface, f)) {
+        if (s_composed_err.fetch_add(1, std::memory_order_relaxed) < 16)
+            PN_INFO("[dxgk] present_composed failed: surface=%llx %dx%d fmt=%u flags=%x",
+                    static_cast<unsigned long long>(surface), f->width, f->height, a.format, flags);
+        return st::INVALID_HANDLE;
+    }
+    if (s_composed_log.fetch_add(1, std::memory_order_relaxed) < 6 && !f->pixels.empty()) {
+        const size_t mid = size_t(f->height / 2) * size_t(f->width) + size_t(f->width / 2);
+        PN_INFO("[dxgk] present_composed #%u: surface=%llx %dx%d fmt=%u flags=%x px0=%08x pxm=%08x",
+                s_composed_log.load(std::memory_order_relaxed), static_cast<unsigned long long>(surface),
+                f->width, f->height, a.format, flags, f->pixels[0], f->pixels[mid]);
+    }
     frame_done(p);
     return st::SUCCESS;
 }
@@ -813,7 +827,13 @@ NTSYS(NtGdiDdDDIPresent) {
     auto src = p ? find(*gp<u32>(p + 0x14), Object::Allocation) : nullptr;
     u32 flags = p ? *gp<u32>(p + 0x58) : 0;
     PN_TRACE("    present to %llx, flags %x, interval %u, %u rects", static_cast<unsigned long long>(p ? *gp<u64>(p + 8) : 0), flags, p ? *gp<u32>(p + 0x54) : 0, p ? *gp<u32>(p + 0x40) : 0);
-    if (!ctx || !src || !src->memory) return st::INVALID_PARAMETER;
+    static std::atomic<u32> s_present_log{0}, s_present_err{0};
+    if (!ctx || !src || !src->memory) {
+        if (s_present_err.fetch_add(1, std::memory_order_relaxed) < 16)
+            PN_INFO("[dxgk] present invalid: ctx=%d src=%d mem=%llx flags=%x",
+                    ctx != nullptr, src != nullptr, static_cast<unsigned long long>(src ? src->memory : 0), flags);
+        return st::INVALID_PARAMETER;
+    }
     auto& a = src->what;
     // DXGI formats: B8G8R8A8, B8G8R8X8 and R8G8B8A8, each with their sRGB and typeless kin.
     bool bgra = (a.format >= 87 && a.format <= 88) || (a.format >= 90 && a.format <= 93), rgba = a.format >= 27 && a.format <= 29;
@@ -837,7 +857,12 @@ NTSYS(NtGdiDdDDIPresent) {
     UserGuard lock;
     Window* w = whole ? whole_screen_window() : window(*gp<u64>(p + 8));
     if (!w && whole) return frame_done(p), st::SUCCESS;  // minimized: nobody sees it
-    if (!w) return st::INVALID_PARAMETER;
+    if (!w) {
+        if (s_present_err.fetch_add(1, std::memory_order_relaxed) < 16)
+            PN_INFO("[dxgk] present no window: hwnd=%llx flags=%x %ux%u fmt=%u",
+                    static_cast<unsigned long long>(*gp<u64>(p + 8)), flags, a.width, a.height, a.format);
+        return st::INVALID_PARAMETER;
+    }
     if (!(flags & 0x40)) to = Rect{0, 0, w->client().width(), w->client().height()};  // DstRectValid
     if (!(flags & 0x80)) from = Rect{0, 0, static_cast<i32>(a.width), static_cast<i32>(a.height)};  // SrcRectValid
     // The token of a swap chain that flips: the colour beside the frame {r, g, b, a}@0x1E4, which is there only where the frame
@@ -854,6 +879,19 @@ NTSYS(NtGdiDdDDIPresent) {
     b->height = static_cast<i32>(a.height);
     b->dib_bits = other_bits ? reinterpret_cast<u64>(made.data()) : src->memory;
     b->dib_stride = other_bits ? static_cast<i32>(a.width * 4) : a.pitch;
+    const u32 seq = s_present_log.fetch_add(1, std::memory_order_relaxed);
+    if (seq < 6) {
+        u32 px0 = 0, pxm = 0;
+        if (b->width > 0 && b->height > 0 && b->dib_bits && u64(b->dib_stride) >= u64(b->width) * 4) {
+            const auto* row0 = reinterpret_cast<const u32*>(b->dib_bits);
+            const auto* rowm = reinterpret_cast<const u32*>(b->dib_bits + u64(b->height / 2) * u64(b->dib_stride));
+            px0 = row0[0];
+            pxm = rowm[b->width / 2];
+        }
+        PN_INFO("[dxgk] present #%u: hwnd=%llx whole=%d %dx%d fmt=%u flags=%x from=%d,%d,%d,%d to=%d,%d,%d,%d px0=%08x pxm=%08x",
+                seq + 1, static_cast<unsigned long long>(w->hwnd), whole ? 1 : 0, b->width, b->height, a.format, flags,
+                from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom, px0, pxm);
+    }
     u64 h = window_dc(w, false);
     if (auto d = dc_get(h)) {
         put_frame(*d, to, *b, from, rgba);
