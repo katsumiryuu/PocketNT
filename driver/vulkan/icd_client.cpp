@@ -12,7 +12,7 @@ bool IcdClient::connect() {
     Escape e{};
     e.magic = Escape::kMagic;
     e.op = Escape::Connect;
-    if (escape_(e) != 0 || !e.p) return false;
+    if (escape_(e) != 0 || !e.p || e.a != kProtocolVersion) return false;
     header_ = reinterpret_cast<Header*>(static_cast<uintptr_t>(e.p));
     ring_.data = reinterpret_cast<u8*>(header_) + kHeaderBytes;
     ring_.capacity = kRingSize;

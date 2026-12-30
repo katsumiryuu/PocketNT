@@ -22,6 +22,8 @@
 #include "icd_client.hpp"
 #include "vk_features_abi.hpp"
 #include "vk_limits_abi.hpp"
+#include "modern_wire.hpp"
+#include <chrono>
 
 namespace {
 
@@ -66,8 +68,14 @@ struct KmtEscape {  // D3DKMT_ESCAPE
 
 using D3DKMTEscapeFn = LONG(WINAPI*)(const KmtEscape*);
 
+namespace wire = pntvk::wire;
+using pntvk::u32;
+using pntvk::u64;
+
 struct DispatchableObject {
     uintptr_t loader_magic = kIcdMagic;
+    u64 enabled = 0;
+    bool recording_error = false;
     uint64_t remote_handle = 0;
     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
     uint32_t queue_family = 0;  // graphics/present queue family chosen at vkCreateDevice
@@ -412,6 +420,17 @@ bool any_bool_set(const void* struct_ptr, uint32_t count) {
     return false;
 }
 
+struct FeatureNode { u64 mask; u32 shift, count; };
+FeatureNode feature_node(u32 type) {
+    switch (type) {
+    case 1000207000: return {pntvk::kTimeline, 37, 1};
+    case 1000261000: return {pntvk::kHostReset, 36, 1};
+    case 1000211000: return {pntvk::kMemoryModel | pntvk::kMemoryScope | pntvk::kMemoryChains, 41, 3};
+    case 1000314007: return {pntvk::kSync2, 9, 1};
+    default: return {};
+    }
+}
+
 VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfoAbi* ci, const void*, VkInstance* pDevice) {
     if (!pd || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
     pntvk::IcdClient* c = get_client();
@@ -444,22 +463,43 @@ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreate
 
         const pntvk::abi::VkPhysicalDeviceFeaturesAbi* feats =
             reinterpret_cast<const pntvk::abi::VkPhysicalDeviceFeaturesAbi*>(ci->pEnabledFeatures);
+        u64 seen_modern = 0;
         bool saw_vk11 = false;
         bool saw_sdp = false;
         VkResult pnext_err = VK_SUCCESS;
         const bool walk_ok = pntvk::abi::walk_pnext(
             reinterpret_cast<const VkBaseInStructureAbi*>(ci->pNext),
             [&](const VkBaseInStructureAbi* p) -> bool {
+                auto info = feature_node(p->sType);
+                if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                    info = {pntvk::kSupportedVk12Features, 0, 47};
+                if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+                    info = {pntvk::kSupportedVk13Features, 0, 15};
+                if (info.mask) {
+                    if (seen_modern & info.mask) return false;
+                    seen_modern |= info.mask;
+                    const auto* fields = reinterpret_cast<const u32*>(p + 1);
+                    for (u32 i = 0; i < info.count; ++i) {
+                        if (!fields[i]) continue;
+                        const u64 bit = 1ull << (i + info.shift);
+                        if (!(info.mask & bit)) {
+                            pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                            return false;
+                        }
+                        req.enabled_ext_flags |= bit;
+                    }
+                    return true;
+                }
                 switch (p->sType) {
                 case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
-                    if (ci->pEnabledFeatures) {
+                    if (feats) {
                         pnext_err = VK_ERROR_INITIALIZATION_FAILED;
                         return false;
                     }
                     feats = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(p)->features;
                     break;
                 case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
-                    if (saw_sdp) {
+                    if (saw_sdp || saw_vk11) {
                         pnext_err = VK_ERROR_INITIALIZATION_FAILED;
                         return false;
                     }
@@ -477,7 +517,7 @@ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreate
                     break;
                 }
                 case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
-                    if (saw_vk11) {
+                    if (saw_vk11 || saw_sdp) {
                         pnext_err = VK_ERROR_INITIALIZATION_FAILED;
                         return false;
                     }
@@ -489,18 +529,6 @@ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreate
                     }
                     break;
                 }
-                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
-                    if (any_bool_set(p, 47u)) {
-                        pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
-                        return false;
-                    }
-                    break;
-                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
-                    if (any_bool_set(p, 15u)) {
-                        pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
-                        return false;
-                    }
-                    break;
                 case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
                     if (any_bool_set(p, 3u)) {
                         pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -542,6 +570,7 @@ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreate
     auto* dev = new DispatchableObject{};
     dev->remote_handle = rep.device;
     dev->queue_family = rep.queue_family_index;
+    dev->enabled = req.enabled_ext_flags;
     *pDevice = dev;
     return VK_SUCCESS;
 }
@@ -937,6 +966,7 @@ void VKAPI_CALL pnt_vkGetDeviceQueue(VkInstance device, uint32_t queueFamilyInde
         dev->queue = new DispatchableObject{};
         dev->queue->remote_handle = dev->remote_handle;
         dev->queue->queue_family = dev->queue_family;
+        dev->queue->enabled = dev->enabled;
     }
     *pQueue = dev->queue;
 }
@@ -1274,6 +1304,7 @@ VkResult VKAPI_CALL pnt_vkAllocateCommandBuffers(VkInstance device, const VkComm
         auto* obj = new DispatchableObject{};
         obj->remote_handle = h;
         obj->owner_device = dev->remote_handle;
+        obj->enabled = dev->enabled;
         pCmds[i] = obj;
     }
     return VK_SUCCESS;
@@ -1296,6 +1327,7 @@ VkResult VKAPI_CALL pnt_vkBeginCommandBuffer(VkInstance cmd, const VkCommandBuff
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+    obj->recording_error = false;
     return c->begin_command_buffer(obj->owner_device, obj->remote_handle, bi->flags) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -1304,7 +1336,8 @@ VkResult VKAPI_CALL pnt_vkEndCommandBuffer(VkInstance cmd) {
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
-    return c->end_command_buffer(obj->owner_device, obj->remote_handle) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+    const bool ended = c->end_command_buffer(obj->owner_device, obj->remote_handle);
+    return ended && !obj->recording_error ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 void VKAPI_CALL pnt_vkCmdBeginRenderPass(VkInstance cmd, const VkRenderPassBeginInfoAbi* bi, uint32_t) {
@@ -2267,6 +2300,17 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDev
 void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2Abi* pProps) {
     if (!pProps) return;
     pnt_vkGetPhysicalDeviceProperties(pd, &pProps->properties);
+    if (!pd || !pProps->pNext) return;
+    pntvk::PhysicalDeviceFeaturesExtPayload ef{};
+    auto* c = get_client();
+    if (!c || !c->get_physical_device_features_ext(handle_of(pd), ef)) return;
+    pntvk::abi::walk_pnext(static_cast<pntvk::abi::VkBaseOutStructureAbi*>(pProps->pNext), [&](auto* node) {
+        if (node->sType == 1000207001u) {
+            struct TimelineProperties { u32 type; void* next; u64 difference; };
+            reinterpret_cast<TimelineProperties*>(node)->difference = ef.max_timeline_difference;
+        }
+        return true;
+    });
 }
 
 void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* pFeatures) {
@@ -2282,6 +2326,13 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysical
     (void)pntvk::abi::walk_pnext(
         reinterpret_cast<pntvk::abi::VkBaseOutStructureAbi*>(pFeatures->pNext),
         [&](pntvk::abi::VkBaseOutStructureAbi* node) -> bool {
+            const auto info = feature_node(node->sType);
+            if (info.mask) {
+                auto* fields = reinterpret_cast<u32*>(node + 1);
+                for (u32 i = 0; i < info.count; ++i)
+                    fields[i] = !!(ef.bridge_ext_flags & info.mask & (1ull << (i + info.shift)));
+                return true;
+            }
             switch (node->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
                 auto* vk11 = reinterpret_cast<pntvk::abi::VkPhysicalDeviceVulkan11FeaturesAbi*>(node);

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <type_traits>
 
 #include "../common/vk_protocol.hpp"
 #include "daemon_loop.hpp"
@@ -29,6 +30,7 @@
 #include "ring.hpp"
 #include "server_dispatch.hpp"
 #include "triangle.hpp"
+#include "modern_wire.hpp"
 
 using namespace pntvk;
 
@@ -56,6 +58,20 @@ struct PhysicalDeviceState {
 
 struct LogicalDeviceState {
     VkDevice device = VK_NULL_HANDLE;
+    u64 enabled = 0;
+    u32 timestamp_bits = 0;
+    struct {
+        PFN_vkGetSemaphoreCounterValue counter{};
+        PFN_vkWaitSemaphores wait{};
+        PFN_vkSignalSemaphore signal{};
+        PFN_vkResetQueryPool reset{};
+        PFN_vkQueueSubmit2 submit{};
+        PFN_vkCmdPipelineBarrier2 barrier{};
+        PFN_vkCmdWriteTimestamp2 timestamp{};
+        PFN_vkCmdSetEvent2 set_event{};
+        PFN_vkCmdResetEvent2 reset_event{};
+        PFN_vkCmdWaitEvents2 wait_events{};
+    } fn;
     VkQueue queue = VK_NULL_HANDLE;
     u32 queue_family = 0;
     u32 max_image_dim_2d = 4096;
@@ -435,7 +451,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = std::make_shared<PhysicalDeviceState>();
             st->device = pd;
             vkGetPhysicalDeviceProperties(pd, &st->props);
-            st->host_api_version = st->props.apiVersion;
+            st->host_api_version = std::min(host_api_version, st->props.apiVersion);
             vkGetPhysicalDeviceFeatures(pd, &st->features);
             const auto* fields = reinterpret_cast<const VkBool32*>(&st->features);
             u64 host_feat_lo = 0;
@@ -488,7 +504,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
                     vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
             }
-            if (get_feats2) {
+            if (get_feats2 && st->host_api_version >= VK_API_VERSION_1_1) {
                 VkPhysicalDeviceFeatures2 f2{};
                 f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
                 VkPhysicalDeviceVulkan11Features vk11{};
@@ -501,10 +517,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     reinterpret_cast<VkBaseOutStructure*>(node)->pNext = reinterpret_cast<VkBaseOutStructure*>(tail);
                     tail = node;
                 };
-                if (st->host_api_version >= VK_API_VERSION_1_1) {
+                if (st->host_api_version >= VK_API_VERSION_1_2) {
                     vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
                     chain(&vk11);
-                } else if (st->host_has_sdp_ext) {
+                } else {
                     sdp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
                     chain(&sdp);
                 }
@@ -520,12 +536,22 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     rob2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
                     chain(&rob2);
                 }
+                VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+                VkPhysicalDeviceHostQueryResetFeatures reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+                VkPhysicalDeviceVulkanMemoryModelFeatures model{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+                VkPhysicalDeviceSynchronization2Features sync{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+                if (st->host_api_version < VK_API_VERSION_1_2) {
+                    if (host_has_ext("VK_KHR_timeline_semaphore")) chain(&timeline);
+                    if (host_has_ext("VK_EXT_host_query_reset")) chain(&reset);
+                    if (host_has_ext("VK_KHR_vulkan_memory_model")) chain(&model);
+                }
+                if (st->host_api_version < VK_API_VERSION_1_3 && host_has_ext("VK_KHR_synchronization2")) chain(&sync);
                 f2.pNext = tail;
                 get_feats2(pd, &f2);
-                if (st->host_api_version >= VK_API_VERSION_1_1) {
+                if (st->host_api_version >= VK_API_VERSION_1_2) {
                     st->ext_features.host_vk11 = pack_bools(&vk11, 12u);
                     if (vk11.shaderDrawParameters) host_sdp_feat = true;
-                } else if (st->host_has_sdp_ext && sdp.shaderDrawParameters) {
+                } else if (sdp.shaderDrawParameters) {
                     st->ext_features.host_vk11 |= (1ull << 11);
                     host_sdp_feat = true;
                 }
@@ -535,6 +561,24 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (st->host_api_version >= VK_API_VERSION_1_3) {
                     st->ext_features.host_vk13 = pack_bools(&vk13, 15u);
                 }
+                auto& ef = st->ext_features;
+                if (timeline.timelineSemaphore) ef.host_vk12 |= kTimeline;
+                if (reset.hostQueryReset) ef.host_vk12 |= kHostReset;
+                if (model.vulkanMemoryModel) ef.host_vk12 |= kMemoryModel;
+                if (model.vulkanMemoryModelDeviceScope) ef.host_vk12 |= kMemoryScope;
+                if (model.vulkanMemoryModelAvailabilityVisibilityChains) ef.host_vk12 |= kMemoryChains;
+                if (sync.synchronization2) ef.host_vk13 |= kSync2;
+                ef.bridge_vk12 = ef.host_vk12 & (kMemoryModel | kMemoryScope | kMemoryChains);
+                ef.bridge_vk13 = 0;
+                if (!(ef.bridge_vk12 & kMemoryModel)) ef.bridge_vk12 &= ~(kMemoryScope | kMemoryChains);
+                if (ef.bridge_vk12 & kTimeline) {
+                    VkPhysicalDeviceTimelineSemaphoreProperties tp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES};
+                    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tp};
+                    vkGetPhysicalDeviceProperties2(pd, &props);
+                    ef.max_timeline_difference = tp.maxTimelineSemaphoreValueDifference;
+                    if (!ef.max_timeline_difference) ef.bridge_vk12 &= ~kTimeline;
+                }
+                ef.bridge_ext_flags = ef.bridge_vk12 | ef.bridge_vk13;
                 if (host_has_rob2_ext) {
                     st->ext_features.host_rob2 = pack_bools(&rob2, 3u);
                 }
@@ -543,7 +587,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->allowed_shader_draw_params = host_sdp_feat;
             if (st->allowed_shader_draw_params) {
                 st->ext_features.bridge_vk11 = kSupportedVk11Features;
-                st->ext_features.bridge_ext_flags = kExtFeatShaderDrawParameters;
+                st->ext_features.bridge_ext_flags |= kExtFeatShaderDrawParameters;
             }
 
             // Audit exposed limits so they honestly match what the bridge implements end-to-end.
@@ -683,6 +727,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 std::strncpy(sdp.name, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME, sizeof(sdp.name) - 1);
                 sdp.spec_version = VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION;
                 exts.push_back(sdp);
+            }
+            for (auto ext : kModernExtensions) {
+                if (!(st->ext_features.bridge_ext_flags & ext.bit)) continue;
+                ExtensionPropertyPayload e{};
+                std::strncpy(e.name, ext.name, sizeof(e.name) - 1);
+                e.spec_version = ext.spec_version;
+                exts.push_back(e);
             }
             out.resize(exts.size() * sizeof(ExtensionPropertyPayload));
             std::memcpy(out.data(), exts.data(), out.size());
@@ -866,6 +917,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             }
             bool req_swapchain_ext = false;
             bool req_sdp_ext = false;
+            u64 requested = 0;
             for (u32 i = 0; i < req.ext_count; ++i) {
                 const char* name = req.exts[i];
                 if (!std::memchr(name, '\0', kMaxNameBytes)) {
@@ -886,6 +938,14 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     }
                     req_sdp_ext = true;
                 } else {
+                    u64 bit = 0;
+                    for (auto ext : kModernExtensions) {
+                        if (!std::strcmp(name, ext.name)) bit = ext.bit;
+                    }
+                    if ((pd->ext_features.bridge_ext_flags & bit) && !(requested & bit)) {
+                        requested |= bit;
+                        continue;
+                    }
                     rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
                     return send_rep();
                 }
@@ -901,7 +961,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
                 return send_rep();
             }
-            if ((req.enabled_ext_flags & ~pd->ext_features.bridge_ext_flags) != 0) {
+            if ((req.enabled_ext_flags & ~pd->ext_features.bridge_ext_flags) ||
+                ((req.enabled_ext_flags & (kMemoryScope | kMemoryChains)) && !(req.enabled_ext_flags & kMemoryModel))) {
                 rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
                 return send_rep();
             }
@@ -934,18 +995,29 @@ struct VulkanDaemon final : ControlHandler, Backend {
             dci.queueCreateInfoCount = 1;
             dci.pQueueCreateInfos = &qci;
             dci.pEnabledFeatures = features_ptr;
-            VkPhysicalDeviceVulkan11Features sdp_vk11{};
-            const char* host_exts[1] = {VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME};
+            const u64 enabled = req.enabled_ext_flags;
+            const char* host_exts[5]{};
+            dci.ppEnabledExtensionNames = host_exts;
+            auto enable = [&](auto& feature, const char* extension, u32 promoted) {
+                feature.pNext = const_cast<void*>(dci.pNext);
+                dci.pNext = &feature;
+                if (pd->host_api_version < promoted) host_exts[dci.enabledExtensionCount++] = extension;
+            };
+            VkPhysicalDeviceShaderDrawParametersFeatures sdp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, nullptr, VK_TRUE};
             if (enable_sdp) {
-                if (pd->host_api_version >= VK_API_VERSION_1_1) {
-                    sdp_vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-                    sdp_vk11.shaderDrawParameters = VK_TRUE;
-                    dci.pNext = &sdp_vk11;
-                } else {
-                    dci.enabledExtensionCount = 1;
-                    dci.ppEnabledExtensionNames = host_exts;
-                }
+                if (pd->host_api_version >= VK_API_VERSION_1_1)
+                    enable(sdp, "VK_KHR_shader_draw_parameters", VK_API_VERSION_1_1);
+                else host_exts[dci.enabledExtensionCount++] = "VK_KHR_shader_draw_parameters";
             }
+            VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, nullptr, VK_TRUE};
+            VkPhysicalDeviceHostQueryResetFeatures reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, nullptr, VK_TRUE};
+            VkPhysicalDeviceVulkanMemoryModelFeatures model{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
+                nullptr, VK_TRUE, bool(enabled & kMemoryScope), bool(enabled & kMemoryChains)};
+            VkPhysicalDeviceSynchronization2Features sync{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, nullptr, VK_TRUE};
+            if (enabled & kTimeline) enable(timeline, "VK_KHR_timeline_semaphore", VK_API_VERSION_1_2);
+            if (enabled & kHostReset) enable(reset, "VK_EXT_host_query_reset", VK_API_VERSION_1_2);
+            if (enabled & kMemoryModel) enable(model, "VK_KHR_vulkan_memory_model", VK_API_VERSION_1_2);
+            if (enabled & kSync2) enable(sync, "VK_KHR_synchronization2", VK_API_VERSION_1_3);
             VkDevice dev = VK_NULL_HANDLE;
             const VkResult vr = vkCreateDevice(pd->device, &dci, nullptr, &dev);
             if (vr != VK_SUCCESS || dev == VK_NULL_HANDLE) {
@@ -955,6 +1027,30 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
             st->queue_family = qfam;
+            st->enabled = enabled;
+            st->timestamp_bits = pd->queues[qfam].timestampValidBits;
+            auto load = [&](auto& fn, const char* core, const char* ext, u32 promoted) {
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
+                    vkGetDeviceProcAddr(dev, pd->host_api_version >= promoted ? core : ext));
+                return fn != nullptr;
+            };
+            auto& f = st->fn;
+            if (((enabled & kTimeline) &&
+                 (!load(f.counter, "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR", VK_API_VERSION_1_2) ||
+                  !load(f.wait, "vkWaitSemaphores", "vkWaitSemaphoresKHR", VK_API_VERSION_1_2) ||
+                  !load(f.signal, "vkSignalSemaphore", "vkSignalSemaphoreKHR", VK_API_VERSION_1_2))) ||
+                ((enabled & kHostReset) && !load(f.reset, "vkResetQueryPool", "vkResetQueryPoolEXT", VK_API_VERSION_1_2)) ||
+                ((enabled & kSync2) &&
+                 (!load(f.submit, "vkQueueSubmit2", "vkQueueSubmit2KHR", VK_API_VERSION_1_3) ||
+                  !load(f.barrier, "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR", VK_API_VERSION_1_3) ||
+                  !load(f.timestamp, "vkCmdWriteTimestamp2", "vkCmdWriteTimestamp2KHR", VK_API_VERSION_1_3) ||
+                  !load(f.set_event, "vkCmdSetEvent2", "vkCmdSetEvent2KHR", VK_API_VERSION_1_3) ||
+                  !load(f.reset_event, "vkCmdResetEvent2", "vkCmdResetEvent2KHR", VK_API_VERSION_1_3) ||
+                  !load(f.wait_events, "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR", VK_API_VERSION_1_3)))) {
+                vkDestroyDevice(dev, nullptr);
+                rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                return send_rep();
+            }
             st->max_image_dim_2d = pd->exposed_limits.maxImageDimension2D ? pd->exposed_limits.maxImageDimension2D : 4096u;
             st->multi_draw_indirect = (req.has_features && (req.enabled_features_lo & (1ull << 9)) != 0);
             st->shader_draw_parameters = enable_sdp;

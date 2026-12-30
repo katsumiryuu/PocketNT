@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 5;  // skips 4 per AGENTS.md versioning rule
+constexpr u32 kProtocolVersion = 6;  // modern synchronization and queries
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
@@ -211,6 +211,13 @@ enum class Op : u32 {
     GetPhysicalDeviceFeaturesExt = 92,
     CmdDrawIndirect = 93,
     CmdDrawIndexedIndirect = 94,
+    TimelineCounter = 95,
+    TimelineSignal = 96,
+    TimelineWait = 97,
+    SubmitBatch = 98,
+    Dependency = 99,
+    Event = 100,
+    QueryPool = 101,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -957,6 +964,13 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::GetPhysicalDeviceFeaturesExt:
     case Op::CmdDrawIndirect:
     case Op::CmdDrawIndexedIndirect: return sizeof(HandleCmd);
+    case Op::TimelineCounter:
+    case Op::TimelineSignal:
+    case Op::TimelineWait:
+    case Op::SubmitBatch:
+    case Op::Dependency:
+    case Op::Event:
+    case Op::QueryPool: return 0;  // control socket only
     case Op::AllocateMemory: return sizeof(AllocateMemoryCmd);
     case Op::CreateBuffer: return sizeof(CreateBufferCmd);
     case Op::CreateImage: return sizeof(CreateImageCmd);
@@ -1091,10 +1105,27 @@ constexpr u64 kSupportedFeaturesLo =
 // Extended pNext feature flags (fixed-width bitmasks, never raw pointers across processes).
 constexpr u64 kExtFeatShaderDrawParameters = (1ull << 0);  // VK_KHR_shader_draw_parameters / Vk11[11]
 constexpr u64 kSupportedVk11Features = (1ull << 11);       // shaderDrawParameters
-constexpr u64 kSupportedVk12Features = 0ull;
-constexpr u64 kSupportedVk13Features = 0ull;
+constexpr u64 kTimeline = 1ull << 37;
+constexpr u64 kHostReset = 1ull << 36;
+constexpr u64 kMemoryModel = 1ull << 41;
+constexpr u64 kMemoryScope = 1ull << 42;
+constexpr u64 kMemoryChains = 1ull << 43;
+constexpr u64 kSync2 = 1ull << 9;
+constexpr u64 kSupportedVk12Features = kTimeline | kHostReset | kMemoryModel | kMemoryScope | kMemoryChains;
+constexpr u64 kSupportedVk13Features = kSync2;
+struct ModernExtension {
+    const char* name;
+    u64 bit;
+    u32 spec_version;
+};
+constexpr ModernExtension kModernExtensions[] = {
+    {"VK_KHR_timeline_semaphore", kTimeline, 2},
+    {"VK_EXT_host_query_reset", kHostReset, 1},
+    {"VK_KHR_vulkan_memory_model", kMemoryModel, 3},
+    {"VK_KHR_synchronization2", kSync2, 1},
+};
 constexpr u64 kSupportedRob2Features = 0ull;
-constexpr u64 kSupportedExtFeatures = kExtFeatShaderDrawParameters;
+constexpr u64 kSupportedExtFeatures = kExtFeatShaderDrawParameters | kSupportedVk12Features | kSupportedVk13Features;
 
 // Separates capabilities actually supported end-to-end by the bridge from real host GPU capabilities.
 struct PhysicalDeviceFeaturesExtPayload {
@@ -1110,8 +1141,9 @@ struct PhysicalDeviceFeaturesExtPayload {
     u64 host_vk12;
     u64 host_vk13;
     u64 host_rob2;
+    u64 max_timeline_difference;
 };
-static_assert(sizeof(PhysicalDeviceFeaturesExtPayload) == 96);
+static_assert(sizeof(PhysicalDeviceFeaturesExtPayload) == 104);
 
 struct FormatPropertiesReq {
     u64 physical_device;
