@@ -107,6 +107,13 @@ bool IcdClient::get_physical_device_features(u64 device, PhysicalDeviceFeaturesP
     return query(Op::GetPhysicalDeviceFeatures, &device, sizeof(device), &out_features, sizeof(out_features), &written) && written == sizeof(out_features);
 }
 
+bool IcdClient::get_physical_device_features_ext(u64 device, PhysicalDeviceFeaturesExtPayload& out_features) {
+    out_features = PhysicalDeviceFeaturesExtPayload{};
+    u32 written = 0;
+    return query(Op::GetPhysicalDeviceFeaturesExt, &device, sizeof(device), &out_features, sizeof(out_features), &written) &&
+           written == sizeof(out_features);
+}
+
 bool IcdClient::enumerate_device_extensions(u64 physical_device, std::vector<ExtensionPropertyPayload>& out_exts) {
     out_exts.clear();
     if (!physical_device) return false;
@@ -478,6 +485,16 @@ bool IcdClient::cmd_draw(const CmdDrawReq& req) {
 bool IcdClient::cmd_draw_indexed(const CmdDrawIndexedReq& req) {
     if (!req.device || !req.cmd) return false;
     return query(Op::CmdDrawIndexed, &req, sizeof(req), nullptr, 0, nullptr);
+}
+
+bool IcdClient::cmd_draw_indirect(const CmdDrawIndirectReq& req) {
+    if (!req.device || !req.cmd || !req.buffer) return false;
+    return query(Op::CmdDrawIndirect, &req, sizeof(req), nullptr, 0, nullptr);
+}
+
+bool IcdClient::cmd_draw_indexed_indirect(const CmdDrawIndirectReq& req) {
+    if (!req.device || !req.cmd || !req.buffer) return false;
+    return query(Op::CmdDrawIndexedIndirect, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
 bool IcdClient::queue_submit(const SubmitCmdReq& req) {

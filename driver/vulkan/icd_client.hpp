@@ -39,6 +39,7 @@ public:
     bool get_physical_device_queue_families(u64 device, std::vector<QueueFamilyPropsPayload>& out_queues);
     bool get_physical_device_memory_properties(u64 device, MemoryPropertiesPayload& out_memory);
     bool get_physical_device_features(u64 device, PhysicalDeviceFeaturesPayload& out_features);
+    bool get_physical_device_features_ext(u64 device, PhysicalDeviceFeaturesExtPayload& out_features);
     bool get_physical_device_format_properties(u64 device, u32 format, FormatPropertiesPayload& out_props);
     bool get_physical_device_image_format_properties(const ImageFormatPropertiesReq& req,
                                                      ImageFormatPropertiesPayload& out_props);
@@ -107,6 +108,8 @@ public:
     bool cmd_bind_pipeline(u64 device, u64 cmd, u64 pipeline, u32 bind_point);
     bool cmd_draw(const CmdDrawReq& req);
     bool cmd_draw_indexed(const CmdDrawIndexedReq& req);
+    bool cmd_draw_indirect(const CmdDrawIndirectReq& req);
+    bool cmd_draw_indexed_indirect(const CmdDrawIndirectReq& req);
     bool queue_submit(const SubmitCmdReq& req);
     bool cmd_copy_image_to_buffer(const CmdCopyImageToBufferReq& req);
     bool read_memory(u64 device, u64 memory, u64 offset, void* out_data, u64 size);

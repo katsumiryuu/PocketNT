@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 3;
+constexpr u32 kProtocolVersion = 5;  // skips 4 per AGENTS.md versioning rule
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
@@ -207,6 +207,10 @@ enum class Op : u32 {
     GetPhysicalDeviceImageFormatProperties = 89,
     GetPhysicalDeviceSurfaceFormats = 90,
     GetPhysicalDeviceSurfaceSupport = 91,
+    // Phase 1C.2: pNext feature discovery (host vs bridge) and indirect draws.
+    GetPhysicalDeviceFeaturesExt = 92,
+    CmdDrawIndirect = 93,
+    CmdDrawIndexedIndirect = 94,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -549,6 +553,16 @@ struct CmdDrawIndexedReq {
     u32 reserved;
 };
 static_assert(sizeof(CmdDrawIndexedReq) == 40);
+
+struct CmdDrawIndirectReq {
+    u64 device;
+    u64 cmd;
+    u64 buffer;
+    u64 offset;
+    u32 draw_count;
+    u32 stride;
+};
+static_assert(sizeof(CmdDrawIndirectReq) == 40);
 
 struct SubmitCmdReq {
     u64 device;
@@ -939,7 +953,10 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::GetPhysicalDeviceFormatProperties:
     case Op::GetPhysicalDeviceImageFormatProperties:
     case Op::GetPhysicalDeviceSurfaceFormats:
-    case Op::GetPhysicalDeviceSurfaceSupport: return sizeof(HandleCmd);
+    case Op::GetPhysicalDeviceSurfaceSupport:
+    case Op::GetPhysicalDeviceFeaturesExt:
+    case Op::CmdDrawIndirect:
+    case Op::CmdDrawIndexedIndirect: return sizeof(HandleCmd);
     case Op::AllocateMemory: return sizeof(AllocateMemoryCmd);
     case Op::CreateBuffer: return sizeof(CreateBufferCmd);
     case Op::CreateImage: return sizeof(CreateImageCmd);
@@ -1032,10 +1049,13 @@ static_assert(sizeof(PhysicalDeviceFeaturesPayload) == 16);
 constexpr u32 kMaxExposedApiVersion = (1u << 22);  // Vulkan 1.0.0
 constexpr u32 kSupportedSwapchainUsage = 0x13u;    // TRANSFER_SRC | TRANSFER_DST | COLOR_ATTACHMENT
 constexpr u32 kMaxRequestedDeviceExtensions = 16;
+constexpr u32 kMaxDrawIndirectCount = 65536u;
+constexpr u32 kVkBufferUsageIndirectBufferBit = 0x100u;
 
 // Vulkan 1.0 VkPhysicalDeviceFeatures indices (0..54) supported end-to-end by pntvk when the host GPU supports them.
+// Phase 1C.2 adds multiDrawIndirect(9) backed by Op::CmdDrawIndirect / Op::CmdDrawIndexedIndirect.
 // Excluded (not yet implemented in bridge/pipeline): independentBlend(3), geometryShader(4), tessellationShader(5),
-// sampleRateShading(6), dualSrcBlend(7), logicOp(8), multiDrawIndirect(9), drawIndirectFirstInstance(10),
+// sampleRateShading(6), dualSrcBlend(7), logicOp(8), drawIndirectFirstInstance(10),
 // depthClamp(11), depthBiasClamp(12), fillModeNonSolid(13), depthBounds(14), alphaToOne(17), multiViewport(18),
 // occlusionQueryPrecise(23), pipelineStatisticsQuery(24), shaderTessellationAndGeometryPointSize(27),
 // shaderStorageImageMultisample(30), shaderResourceResidency(42), sparse*(44..52), variableMultisampleRate(53),
@@ -1044,6 +1064,7 @@ constexpr u64 kSupportedFeaturesLo =
     (1ull << 0) |   // robustBufferAccess
     (1ull << 1) |   // fullDrawIndexUint32
     (1ull << 2) |   // imageCubeArray
+    (1ull << 9) |   // multiDrawIndirect (Phase 1C.2)
     (1ull << 15) |  // wideLines
     (1ull << 16) |  // largePoints
     (1ull << 19) |  // samplerAnisotropy
@@ -1066,6 +1087,31 @@ constexpr u64 kSupportedFeaturesLo =
     (1ull << 40) |  // shaderInt64
     (1ull << 41) |  // shaderInt16
     (1ull << 43);   // shaderResourceMinLod
+
+// Extended pNext feature flags (fixed-width bitmasks, never raw pointers across processes).
+constexpr u64 kExtFeatShaderDrawParameters = (1ull << 0);  // VK_KHR_shader_draw_parameters / Vk11[11]
+constexpr u64 kSupportedVk11Features = (1ull << 11);       // shaderDrawParameters
+constexpr u64 kSupportedVk12Features = 0ull;
+constexpr u64 kSupportedVk13Features = 0ull;
+constexpr u64 kSupportedRob2Features = 0ull;
+constexpr u64 kSupportedExtFeatures = kExtFeatShaderDrawParameters;
+
+// Separates capabilities actually supported end-to-end by the bridge from real host GPU capabilities.
+struct PhysicalDeviceFeaturesExtPayload {
+    u64 bridge_core_lo;
+    u64 bridge_core_hi;
+    u64 bridge_vk11;
+    u64 bridge_vk12;
+    u64 bridge_vk13;
+    u64 bridge_rob2;
+    u64 bridge_ext_flags;
+    u64 host_core_lo;
+    u64 host_vk11;
+    u64 host_vk12;
+    u64 host_vk13;
+    u64 host_rob2;
+};
+static_assert(sizeof(PhysicalDeviceFeaturesExtPayload) == 96);
 
 struct FormatPropertiesReq {
     u64 physical_device;
@@ -1128,9 +1174,11 @@ struct CreateDeviceReq {
     u32 ext_count;
     u64 enabled_features_lo;
     u64 enabled_features_hi;
+    u64 enabled_ext_flags;
+    u64 reserved_ext;
     char exts[kMaxRequestedDeviceExtensions][kMaxNameBytes];
 };
-static_assert(sizeof(CreateDeviceReq) == 40 + kMaxRequestedDeviceExtensions * kMaxNameBytes);
+static_assert(sizeof(CreateDeviceReq) == 56 + kMaxRequestedDeviceExtensions * kMaxNameBytes);
 
 struct CreateDeviceReply {
     i32 vk_result;

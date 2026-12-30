@@ -1,0 +1,10 @@
+draw indirect multi: 1
+draw indexed indirect multi: 1
+neg no indirect usage: 1
+neg unaligned offset: 1
+neg oob buffer: 1
+neg no feature multi: 1
+pos no feature single: 1
+sdp draw verified: 1
+done
+[exit 0]

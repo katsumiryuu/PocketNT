@@ -7,18 +7,25 @@ reject vulkan 2.0 inst: 1
 dev exts honest: 1
 props2 match+ver 1.0: 1
 features2 match+masked: 1
+features2 pNext safe: 1
+limits audited: 1
 mem2 valid: 1
 queues2 graphics: 1
+queues audited: 1
 fmt props real: 1
 img fmt props real: 1
 reject bogus img fmt: 1
 reject robustness2 ext: 1
 reject geom shader feat: 1
 reject vk11 pNext feat: 1
+reject vk12 pNext feat: 1
 reject vk13 pNext feat: 1
 reject r2 pNext feat: 1
+reject vk11+sdp conflict: 1
+reject pNext cycle: 1
 reject bad queue fam: 1
 create dev negotiated: 1
+sdp vk11 negotiated: 1
 get device queue checked: 1
 win32 surface: 1
 surface+win32 support: 1

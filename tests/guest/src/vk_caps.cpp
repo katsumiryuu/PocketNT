@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../../../driver/vulkan/vk_features_abi.hpp"
 #include "../../../driver/vulkan/vk_limits_abi.hpp"
 
 using Handle = void*;
@@ -19,6 +20,7 @@ using VkBool32 = uint32_t;
 using Fn = void (*)();
 
 constexpr VkResult VK_SUCCESS = 0;
+constexpr VkResult VK_ERROR_INITIALIZATION_FAILED = -3;
 constexpr VkResult VK_ERROR_LAYER_NOT_PRESENT = -6;
 constexpr VkResult VK_ERROR_EXTENSION_NOT_PRESENT = -7;
 constexpr VkResult VK_ERROR_FEATURE_NOT_PRESENT = -8;
@@ -31,9 +33,12 @@ struct InstInfo { uint32_t sType; const void* pNext; uint32_t flags; const AppIn
 struct QueueInfo { uint32_t sType; const void* pNext; uint32_t flags, family, count; const float* prio; };
 struct Features { VkBool32 f[55]; };
 struct Features2 { uint32_t sType; void* pNext; Features features; };
-struct Vk11Features { uint32_t sType; void* pNext; VkBool32 f[12]; };
-struct Vk13Features { uint32_t sType; void* pNext; VkBool32 f[15]; };
-struct Robustness2Features { uint32_t sType; void* pNext; VkBool32 f[3]; };
+using Vk11Features = pntvk::abi::VkPhysicalDeviceVulkan11FeaturesAbi;
+using Vk12Features = pntvk::abi::VkPhysicalDeviceVulkan12FeaturesAbi;
+using Vk13Features = pntvk::abi::VkPhysicalDeviceVulkan13FeaturesAbi;
+using SdpFeatures = pntvk::abi::VkPhysicalDeviceShaderDrawParametersFeaturesAbi;
+using Robustness2Features = pntvk::abi::VkPhysicalDeviceRobustness2FeaturesExtAbi;
+struct UnknownPNext { uint32_t sType; void* pNext; uint32_t sentinel[2]; };
 struct DevInfo {
     uint32_t sType; const void* pNext; uint32_t flags; uint32_t q_n; const QueueInfo* q;
     uint32_t layer_n; const char* const* layers; uint32_t ext_n; const char* const* exts; const Features* features;
@@ -274,14 +279,17 @@ int main() {
     // 4. Device extensions honest enumeration
     uint32_t de_n = 0;
     ExtensionProps dev_exts[16]{};
-    const bool de_ok = call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, nullptr) == VK_SUCCESS &&
-                       de_n == 1 &&
-                       call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, dev_exts) == VK_SUCCESS &&
+    const bool de_enum_ok = call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, nullptr) == VK_SUCCESS &&
+                            (de_n == 1 || de_n == 2) &&
+                            call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, dev_exts) == VK_SUCCESS;
+    const bool has_sdp_ext = de_enum_ok && has_ext(dev_exts, de_n, "VK_KHR_shader_draw_parameters");
+    const bool de_ok = de_enum_ok &&
                        has_ext(dev_exts, de_n, "VK_KHR_swapchain") &&
+                       (de_n == 1 || has_sdp_ext) &&
                        !has_ext(dev_exts, de_n, "VK_EXT_robustness2");
     check("dev exts honest", de_ok);
 
-    // 5. Properties, Properties2, Features, Features2, Memory2, Queues2
+    // 5. Properties, Properties2, Features, Features2 (with pNext chain + unknown sentinel), Memory2, Queues2
     Guarded<Props> g1;
     Guarded<Props2> g2;
     g2.val.sType = 1000059001u;
@@ -327,11 +335,59 @@ int main() {
                     limits_eq ? 1 : 0, aligns_ok ? 1 : 0, p1_canary_ok ? 1 : 0, p2_canary_ok ? 1 : 0);
     }
 
-    Features f1{}; Features2 f2{1000059000u, nullptr, {}};
+    Features f1{};
+    Guarded<UnknownPNext> q_unk;
+    Guarded<Robustness2Features> q_r2;
+    Guarded<SdpFeatures> q_sdp;
+    Guarded<Vk13Features> q_vk13;
+    Guarded<Vk12Features> q_vk12;
+    Guarded<Vk11Features> q_vk11;
+    Guarded<Features2> gf2;
+    std::memset(q_vk11.val.fields, 0xCD, sizeof(q_vk11.val.fields));
+    std::memset(q_vk12.val.fields, 0xCD, sizeof(q_vk12.val.fields));
+    std::memset(q_vk13.val.fields, 0xCD, sizeof(q_vk13.val.fields));
+    std::memset(q_r2.val.fields, 0xCD, sizeof(q_r2.val.fields));
+    q_sdp.val.shaderDrawParameters = 0xCDCDCDCDu;
+    q_unk.val = {0x7FFFFFFEu, nullptr, {0xDEADBEEFu, 0xCAFEBABEu}};
+    q_r2.val.sType = 1000286000u; q_r2.val.pNext = &q_unk.val;
+    q_sdp.val.sType = 1000063000u; q_sdp.val.pNext = &q_r2.val;
+    q_vk13.val.sType = 53u; q_vk13.val.pNext = &q_sdp.val;
+    q_vk12.val.sType = 51u; q_vk12.val.pNext = &q_vk13.val;
+    q_vk11.val.sType = 49u; q_vk11.val.pNext = &q_vk12.val;
+    gf2.val.sType = 1000059000u; gf2.val.pNext = &q_vk11.val;
     call_void("vkGetPhysicalDeviceFeatures", pd, &f1);
-    call_void("vkGetPhysicalDeviceFeatures2KHR", pd, &f2);
-    const bool excluded_clear = !f1.f[3] && !f1.f[4] && !f1.f[5] && !f1.f[9] && !f1.f[11] && !f1.f[13] && !f1.f[23] && !f1.f[44];
-    check("features2 match+masked", excluded_clear && std::memcmp(&f1, &f2.features, sizeof(f1)) == 0);
+    call_void("vkGetPhysicalDeviceFeatures2KHR", pd, &gf2.val);
+    const bool excluded_clear = !f1.f[3] && !f1.f[4] && !f1.f[5] && !f1.f[10] && !f1.f[11] && !f1.f[13] && !f1.f[23] && !f1.f[44];
+    check("features2 match+masked", excluded_clear && std::memcmp(&f1, &gf2.val.features, sizeof(f1)) == 0);
+
+    bool vk11_clean = true;
+    for (int i = 0; i < 11; ++i) if (q_vk11.val.fields[i] != 0) vk11_clean = false;
+    bool vk12_clean = true;
+    for (int i = 0; i < 47; ++i) if (q_vk12.val.fields[i] != 0) vk12_clean = false;
+    bool vk13_clean = true;
+    for (int i = 0; i < 15; ++i) if (q_vk13.val.fields[i] != 0) vk13_clean = false;
+    bool r2_clean = true;
+    for (int i = 0; i < 3; ++i) if (q_r2.val.fields[i] != 0) r2_clean = false;
+    const bool sdp_consistent = (q_vk11.val.fields[11] == q_sdp.val.shaderDrawParameters) &&
+                                ((q_sdp.val.shaderDrawParameters != 0) == has_sdp_ext);
+    const bool unk_intact = q_unk.val.sType == 0x7FFFFFFEu && q_unk.val.pNext == nullptr &&
+                            q_unk.val.sentinel[0] == 0xDEADBEEFu && q_unk.val.sentinel[1] == 0xCAFEBABEu;
+    const bool pnext_canaries = gf2.ok() && q_vk11.ok() && q_vk12.ok() && q_vk13.ok() && q_sdp.ok() && q_r2.ok() && q_unk.ok();
+    check("features2 pNext safe", vk11_clean && vk12_clean && vk13_clean && r2_clean && sdp_consistent && unk_intact && pnext_canaries);
+
+    const bool has_mdi = (f1.f[9] != 0);
+    const bool limits_audited = p1.limits.maxPushConstantsSize == 0u &&
+                                p1.limits.maxViewports == 1u &&
+                                p1.limits.maxColorAttachments == 1u &&
+                                p1.limits.maxFragmentOutputAttachments == 1u &&
+                                p1.limits.maxVertexInputAttributes == 0u &&
+                                p1.limits.maxVertexInputBindings == 0u &&
+                                p1.limits.sparseAddressSpaceSize == 0u &&
+                                p1.limits.maxBoundDescriptorSets >= 4u &&
+                                p1.limits.maxBoundDescriptorSets <= 8u &&
+                                (has_mdi ? (p1.limits.maxDrawIndirectCount >= 1u && p1.limits.maxDrawIndirectCount <= 65536u)
+                                         : (p1.limits.maxDrawIndirectCount == 1u));
+    check("limits audited", limits_audited);
 
     MemProps2 m2{1000059006u, nullptr, {}};
     call_void("vkGetPhysicalDeviceMemoryProperties2", pd, &m2);
@@ -343,10 +399,13 @@ int main() {
     uint32_t qn_get = qn > 16 ? 16 : qn;
     call_void("vkGetPhysicalDeviceQueueFamilyProperties2", pd, &qn_get, qfs);
     uint32_t gfx_q = 0xFFFFFFFFu;
+    bool queues_audited = qn_get > 0;
     for (uint32_t i = 0; i < qn_get; ++i) {
-        if ((qfs[i].qf.flags & 1u) && qfs[i].qf.count > 0) { gfx_q = i; break; }
+        if ((qfs[i].qf.flags & ~0x5u) != 0 || qfs[i].qf.count != 1u || qfs[i].qf.ts_bits != 0u) queues_audited = false;
+        if ((qfs[i].qf.flags & 1u) && qfs[i].qf.count > 0 && gfx_q == 0xFFFFFFFFu) gfx_q = i;
     }
     check("queues2 graphics", qn_get > 0 && gfx_q != 0xFFFFFFFFu);
+    check("queues audited", queues_audited);
 
     // 6. Real FormatProperties / FormatProperties2 & ImageFormatProperties / *2
     FormatProps fp1{}; FormatProps2 fp2{1000059002u, nullptr, {}};
@@ -380,12 +439,17 @@ int main() {
     check("reject geom shader feat", call_rc("vkCreateDevice", pd, &di_bad_feat, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
     Vk11Features vk11_f{49, nullptr, {}};
-    vk11_f.f[8] = 1;  // shaderDrawParameters
+    vk11_f.fields[8] = 1;  // variablePointers (unsupported)
     DevInfo di_vk11{3, &vk11_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
     check("reject vk11 pNext feat", call_rc("vkCreateDevice", pd, &di_vk11, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
+    Vk12Features vk12_f{51, nullptr, {}};
+    vk12_f.fields[37] = 1;  // timelineSemaphore (unsupported)
+    DevInfo di_vk12{3, &vk12_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
+    check("reject vk12 pNext feat", call_rc("vkCreateDevice", pd, &di_vk12, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
+
     Vk13Features vk13_f{53, nullptr, {}};
-    vk13_f.f[13] = 1;  // dynamicRendering
+    vk13_f.fields[12] = 1;  // dynamicRendering (unsupported)
     DevInfo di_vk13{3, &vk13_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
     check("reject vk13 pNext feat", call_rc("vkCreateDevice", pd, &di_vk13, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
@@ -393,19 +457,46 @@ int main() {
     DevInfo di_r2{3, &r2_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
     check("reject r2 pNext feat", call_rc("vkCreateDevice", pd, &di_r2, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
+    Vk11Features conflict_vk11{49, nullptr, {}};
+    SdpFeatures conflict_sdp{1000063000u, &conflict_vk11, 0};
+    DevInfo di_conflict{3, &conflict_sdp, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
+    check("reject vk11+sdp conflict", call_rc("vkCreateDevice", pd, &di_conflict, nullptr, &tmp_dev) == VK_ERROR_INITIALIZATION_FAILED && !tmp_dev);
+
+    UnknownPNext cyc_a{0x7FFFFFFEu, nullptr, {1, 2}};
+    cyc_a.pNext = &cyc_a;
+    DevInfo di_cyc{3, &cyc_a, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
+    check("reject pNext cycle", call_rc("vkCreateDevice", pd, &di_cyc, nullptr, &tmp_dev) == VK_ERROR_INITIALIZATION_FAILED && !tmp_dev);
+
     QueueInfo qi_bad_fam{2, nullptr, 0, 99u, 1, &prio};
     DevInfo di_bad_q{3, nullptr, 0, 1, &qi_bad_fam, 0, nullptr, 0, nullptr, nullptr};
     check("reject bad queue fam", call_rc("vkCreateDevice", pd, &di_bad_q, nullptr, &tmp_dev) != VK_SUCCESS && !tmp_dev);
 
-    // Positive CreateDevice with VK_KHR_swapchain + supported queried features
+    // Positive CreateDevice with VK_KHR_swapchain (+ optional shaderDrawParameters & ignored unknown pNext)
     Features good_feat{};
     good_feat.f[0] = f1.f[0];   // robustBufferAccess if supported
     good_feat.f[1] = f1.f[1];   // fullDrawIndexUint32 if supported
+    good_feat.f[9] = f1.f[9];   // multiDrawIndirect if supported
     good_feat.f[19] = f1.f[19]; // samplerAnisotropy if supported
-    const char* good_dext = "VK_KHR_swapchain";
-    DevInfo di_ok{3, nullptr, 0, 1, &qi, 0, nullptr, 1, &good_dext, &good_feat};
+    UnknownPNext unk_dev{0x7FFFFFFEu, nullptr, {0x11223344u, 0x55667788u}};
+    SdpFeatures sdp_dev{1000063000u, &unk_dev, has_sdp_ext ? 1u : 0u};
+    const char* good_dexts[2] = {"VK_KHR_swapchain", "VK_KHR_shader_draw_parameters"};
+    DevInfo di_ok{3, &sdp_dev, 0, 1, &qi, 0, nullptr, has_sdp_ext ? 2u : 1u, good_dexts, &good_feat};
     Handle device = nullptr;
-    check("create dev negotiated", call_rc("vkCreateDevice", pd, &di_ok, nullptr, &device) == VK_SUCCESS && device != nullptr);
+    check("create dev negotiated",
+          call_rc("vkCreateDevice", pd, &di_ok, nullptr, &device) == VK_SUCCESS &&
+              device != nullptr &&
+              unk_dev.sentinel[0] == 0x11223344u &&
+              unk_dev.sentinel[1] == 0x55667788u);
+
+    Handle sdp_neg_dev = nullptr;
+    Vk11Features sdp_vk11{49, nullptr, {}};
+    sdp_vk11.fields[11] = 1;  // shaderDrawParameters
+    DevInfo di_sdp_vk11{3, &sdp_vk11, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
+    const VkResult sdp_rc = call_rc("vkCreateDevice", pd, &di_sdp_vk11, nullptr, &sdp_neg_dev);
+    const bool sdp_neg_ok = has_sdp_ext ? (sdp_rc == VK_SUCCESS && sdp_neg_dev != nullptr)
+                                        : (sdp_rc == VK_ERROR_FEATURE_NOT_PRESENT && !sdp_neg_dev);
+    if (sdp_neg_dev) call_void("vkDestroyDevice", sdp_neg_dev, nullptr);
+    check("sdp vk11 negotiated", sdp_neg_ok);
 
     Handle q_ok = nullptr, q_bad = reinterpret_cast<Handle>(1);
     call_void("vkGetDeviceQueue", device, gfx_q, 0u, &q_ok);

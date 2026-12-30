@@ -23,6 +23,7 @@
 
 #include "../common/vk_protocol.hpp"
 #include "daemon_loop.hpp"
+#include "vk_features_abi.hpp"
 #include "vk_limits_abi.hpp"
 #include "handle_table.hpp"
 #include "ring.hpp"
@@ -41,8 +42,12 @@ struct PhysicalDeviceState {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     u32 host_api_version = VK_API_VERSION_1_0;
     VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceLimits exposed_limits{};
     VkPhysicalDeviceFeatures features{};
     u64 allowed_features_lo = 0;
+    PhysicalDeviceFeaturesExtPayload ext_features{};
+    bool host_has_sdp_ext = false;
+    bool allowed_shader_draw_params = false;
     VkPhysicalDeviceMemoryProperties memory{};
     std::vector<VkQueueFamilyProperties> queues;
     std::vector<VkExtensionProperties> host_device_exts;
@@ -54,6 +59,9 @@ struct LogicalDeviceState {
     VkQueue queue = VK_NULL_HANDLE;
     u32 queue_family = 0;
     u32 max_image_dim_2d = 4096;
+    bool multi_draw_indirect = false;
+    bool shader_draw_parameters = false;
+    u32 max_draw_indirect_count = 1;
     VkPhysicalDeviceMemoryProperties memory{};
     std::vector<SurfaceFormatPayload> surface_formats;
 };
@@ -234,6 +242,7 @@ struct BufferState {
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
     u64 size = 0;
+    u32 usage = 0;
 };
 
 struct MemoryState {
@@ -451,6 +460,126 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     st->host_device_exts.resize(en);
                 }
             }
+            auto host_has_ext = [&](const char* ext_name) {
+                for (const auto& ep : st->host_device_exts) {
+                    if (std::strcmp(ep.extensionName, ext_name) == 0) return true;
+                }
+                return false;
+            };
+            st->host_has_sdp_ext = host_has_ext(VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME);
+            const bool host_has_rob2_ext = host_has_ext("VK_EXT_robustness2");
+
+            // Query real host GPU features via official Vulkan 1.1 / KHR_get_physical_device_properties2.
+            auto pack_bools = [](const void* struct_ptr, u32 count) -> u64 {
+                const auto* p = reinterpret_cast<const VkBool32*>(
+                    reinterpret_cast<const u8*>(struct_ptr) + sizeof(VkBaseOutStructure));
+                u64 bits = 0;
+                for (u32 i = 0; i < count; ++i) {
+                    if (p[i]) bits |= (1ull << i);
+                }
+                return bits;
+            };
+            st->ext_features.host_core_lo = host_feat_lo;
+            st->ext_features.bridge_core_lo = st->allowed_features_lo;
+            bool host_sdp_feat = st->host_has_sdp_ext;
+            auto get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+            if (!get_feats2) {
+                get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                    vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+            }
+            if (get_feats2) {
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                VkPhysicalDeviceVulkan11Features vk11{};
+                VkPhysicalDeviceVulkan12Features vk12{};
+                VkPhysicalDeviceVulkan13Features vk13{};
+                VkPhysicalDeviceShaderDrawParametersFeatures sdp{};
+                VkPhysicalDeviceRobustness2FeaturesEXT rob2{};
+                void* tail = nullptr;
+                auto chain = [&](void* node) {
+                    reinterpret_cast<VkBaseOutStructure*>(node)->pNext = reinterpret_cast<VkBaseOutStructure*>(tail);
+                    tail = node;
+                };
+                if (st->host_api_version >= VK_API_VERSION_1_1) {
+                    vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+                    chain(&vk11);
+                } else if (st->host_has_sdp_ext) {
+                    sdp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                    chain(&sdp);
+                }
+                if (st->host_api_version >= VK_API_VERSION_1_2) {
+                    vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                    chain(&vk12);
+                }
+                if (st->host_api_version >= VK_API_VERSION_1_3) {
+                    vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                    chain(&vk13);
+                }
+                if (host_has_rob2_ext) {
+                    rob2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+                    chain(&rob2);
+                }
+                f2.pNext = tail;
+                get_feats2(pd, &f2);
+                if (st->host_api_version >= VK_API_VERSION_1_1) {
+                    st->ext_features.host_vk11 = pack_bools(&vk11, 12u);
+                    if (vk11.shaderDrawParameters) host_sdp_feat = true;
+                } else if (st->host_has_sdp_ext && sdp.shaderDrawParameters) {
+                    st->ext_features.host_vk11 |= (1ull << 11);
+                    host_sdp_feat = true;
+                }
+                if (st->host_api_version >= VK_API_VERSION_1_2) {
+                    st->ext_features.host_vk12 = pack_bools(&vk12, 47u);
+                }
+                if (st->host_api_version >= VK_API_VERSION_1_3) {
+                    st->ext_features.host_vk13 = pack_bools(&vk13, 15u);
+                }
+                if (host_has_rob2_ext) {
+                    st->ext_features.host_rob2 = pack_bools(&rob2, 3u);
+                }
+            }
+            // Only expose shaderDrawParameters end-to-end when host supports it via VK 1.1 or KHR extension.
+            st->allowed_shader_draw_params = host_sdp_feat;
+            if (st->allowed_shader_draw_params) {
+                st->ext_features.bridge_vk11 = kSupportedVk11Features;
+                st->ext_features.bridge_ext_flags = kExtFeatShaderDrawParameters;
+            }
+
+            // Audit exposed limits so they honestly match what the bridge implements end-to-end.
+            st->exposed_limits = st->props.limits;
+            st->exposed_limits.sparseAddressSpaceSize = 0;
+            st->exposed_limits.maxPushConstantsSize = 0;
+            st->exposed_limits.maxBoundDescriptorSets =
+                std::min<u32>(st->exposed_limits.maxBoundDescriptorSets, kMaxPipelineDescriptorSetLayouts);
+            st->exposed_limits.maxVertexInputAttributes = 0;
+            st->exposed_limits.maxVertexInputBindings = 0;
+            st->exposed_limits.maxViewports = 1;
+            st->exposed_limits.maxColorAttachments = 1;
+            st->exposed_limits.maxFragmentOutputAttachments = 1;
+            if ((st->allowed_features_lo & (1ull << 9)) != 0) {
+                st->exposed_limits.maxDrawIndirectCount =
+                    std::min<u32>(std::max<u32>(1u, st->props.limits.maxDrawIndirectCount), kMaxDrawIndirectCount);
+            } else {
+                st->exposed_limits.maxDrawIndirectCount = 1u;
+            }
+            if ((st->allowed_features_lo & (1ull << 19)) == 0) {
+                st->exposed_limits.maxSamplerAnisotropy = 1.0f;
+            }
+            st->exposed_limits.maxGeometryShaderInvocations = 0;
+            st->exposed_limits.maxGeometryInputComponents = 0;
+            st->exposed_limits.maxGeometryOutputComponents = 0;
+            st->exposed_limits.maxGeometryOutputVertices = 0;
+            st->exposed_limits.maxGeometryTotalOutputComponents = 0;
+            st->exposed_limits.maxTessellationGenerationLevel = 0;
+            st->exposed_limits.maxTessellationPatchSize = 0;
+            st->exposed_limits.maxTessellationControlPerVertexInputComponents = 0;
+            st->exposed_limits.maxTessellationControlPerVertexOutputComponents = 0;
+            st->exposed_limits.maxTessellationControlPerPatchOutputComponents = 0;
+            st->exposed_limits.maxTessellationControlTotalOutputComponents = 0;
+            st->exposed_limits.maxTessellationEvaluationInputComponents = 0;
+            st->exposed_limits.maxTessellationEvaluationOutputComponents = 0;
+
             // Only advertise swapchain formats genuinely supported by the host GPU for offscreen present.
             const VkFormat kCandidates[] = {
                 VK_FORMAT_B8G8R8A8_UNORM,
@@ -476,11 +605,32 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto first = physicals.get(physical_handles[0]);
             const u32 hv = first ? first->host_api_version : host_api_version;
             const u32 ev = std::min(hv, kMaxExposedApiVersion);
-            std::printf("gpu %s\nvulkan %u.%u.%u\nhost_vulkan %u.%u.%u\ndevices %zu\nok\n",
+            std::printf("gpu %s\nvulkan %u.%u.%u\nhost_vulkan %u.%u.%u\ndevices %zu\n",
                         first ? first->props.deviceName : "unknown",
                         VK_API_VERSION_MAJOR(ev), VK_API_VERSION_MINOR(ev), VK_API_VERSION_PATCH(ev),
                         VK_API_VERSION_MAJOR(hv), VK_API_VERSION_MINOR(hv), VK_API_VERSION_PATCH(hv),
                         physical_handles.size());
+            if (first) {
+                const auto& ef = first->ext_features;
+                std::printf("host_multi_draw_indirect %u\nbridge_multi_draw_indirect %u\n"
+                            "host_shader_draw_params %u\nbridge_shader_draw_params %u\n"
+                            "host_query_reset %u\nhost_timeline_sem %u\nhost_vk_mem_model %u\n"
+                            "host_sync2 %u\nhost_dynamic_rendering %u\nhost_maintenance4 %u\n"
+                            "host_robustness2_buf %u\nhost_robustness2_null %u\n",
+                            (ef.host_core_lo & (1ull << 9)) ? 1u : 0u,
+                            (ef.bridge_core_lo & (1ull << 9)) ? 1u : 0u,
+                            (ef.host_vk11 & (1ull << 11)) ? 1u : 0u,
+                            (ef.bridge_vk11 & (1ull << 11)) ? 1u : 0u,
+                            (ef.host_vk12 & (1ull << 36)) ? 1u : 0u,
+                            (ef.host_vk12 & (1ull << 37)) ? 1u : 0u,
+                            (ef.host_vk12 & (1ull << 41)) ? 1u : 0u,
+                            (ef.host_vk13 & (1ull << 9)) ? 1u : 0u,
+                            (ef.host_vk13 & (1ull << 12)) ? 1u : 0u,
+                            (ef.host_vk13 & (1ull << 14)) ? 1u : 0u,
+                            (ef.host_rob2 & (1ull << 0)) ? 1u : 0u,
+                            (ef.host_rob2 & (1ull << 2)) ? 1u : 0u);
+            }
+            std::puts("ok");
         }
         return !physical_handles.empty();
     }
@@ -523,11 +673,19 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = physicals.get(read_handle(in, in_size));
             if (!st) return -1;
             // Expose only device extensions implemented end-to-end by pntvk.
+            std::vector<ExtensionPropertyPayload> exts;
             ExtensionPropertyPayload sw{};
             std::strncpy(sw.name, "VK_KHR_swapchain", sizeof(sw.name) - 1);
             sw.spec_version = 70;
-            out.resize(sizeof(sw));
-            std::memcpy(out.data(), &sw, sizeof(sw));
+            exts.push_back(sw);
+            if (st->allowed_shader_draw_params) {
+                ExtensionPropertyPayload sdp{};
+                std::strncpy(sdp.name, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME, sizeof(sdp.name) - 1);
+                sdp.spec_version = VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION;
+                exts.push_back(sdp);
+            }
+            out.resize(exts.size() * sizeof(ExtensionPropertyPayload));
+            std::memcpy(out.data(), exts.data(), out.size());
             return 0;
         }
         case Op::EnumeratePhysicalDevices: {
@@ -546,16 +704,16 @@ struct VulkanDaemon final : ControlHandler, Backend {
             p.vendor_id = st->props.vendorID;
             p.device_id = st->props.deviceID;
             p.device_type = static_cast<u32>(st->props.deviceType);
-            p.max_image_dimension_2d = st->props.limits.maxImageDimension2D;
-            p.max_bound_descriptor_sets = st->props.limits.maxBoundDescriptorSets;
-            p.max_push_constants_size = st->props.limits.maxPushConstantsSize;
-            p.min_uniform_buffer_offset_alignment = st->props.limits.minUniformBufferOffsetAlignment;
-            p.min_storage_buffer_offset_alignment = st->props.limits.minStorageBufferOffsetAlignment;
+            p.max_image_dimension_2d = st->exposed_limits.maxImageDimension2D;
+            p.max_bound_descriptor_sets = st->exposed_limits.maxBoundDescriptorSets;
+            p.max_push_constants_size = st->exposed_limits.maxPushConstantsSize;
+            p.min_uniform_buffer_offset_alignment = st->exposed_limits.minUniformBufferOffsetAlignment;
+            p.min_storage_buffer_offset_alignment = st->exposed_limits.minStorageBufferOffsetAlignment;
             std::strncpy(p.device_name, st->props.deviceName, sizeof(p.device_name) - 1);
             std::memcpy(p.pipeline_cache_uuid, st->props.pipelineCacheUUID, sizeof(p.pipeline_cache_uuid));
-            static_assert(sizeof(st->props.limits) == sizeof(p.limits));
-            static_assert(sizeof(st->props.limits) == sizeof(abi::VkPhysicalDeviceLimits64));
-            static_assert(alignof(decltype(st->props.limits)) == alignof(abi::VkPhysicalDeviceLimits64));
+            static_assert(sizeof(st->exposed_limits) == sizeof(p.limits));
+            static_assert(sizeof(st->exposed_limits) == sizeof(abi::VkPhysicalDeviceLimits64));
+            static_assert(alignof(decltype(st->exposed_limits)) == alignof(abi::VkPhysicalDeviceLimits64));
             static_assert(offsetof(VkPhysicalDeviceLimits, minMemoryMapAlignment) ==
                           offsetof(abi::VkPhysicalDeviceLimits64, minMemoryMapAlignment));
             static_assert(offsetof(VkPhysicalDeviceLimits, minTexelBufferOffsetAlignment) ==
@@ -566,7 +724,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                           offsetof(abi::VkPhysicalDeviceLimits64, storageImageSampleCounts));
             static_assert(offsetof(VkPhysicalDeviceLimits, nonCoherentAtomSize) ==
                           offsetof(abi::VkPhysicalDeviceLimits64, nonCoherentAtomSize));
-            std::memcpy(p.limits, &st->props.limits, sizeof(p.limits));
+            std::memcpy(p.limits, &st->exposed_limits, sizeof(p.limits));
             out.resize(sizeof(p));
             std::memcpy(out.data(), &p, sizeof(p));
             return 0;
@@ -579,9 +737,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             out.resize(count * sizeof(QueueFamilyPropsPayload));
             for (size_t i = 0; i < count; ++i) {
                 QueueFamilyPropsPayload p{};
-                p.queue_flags = st->queues[i].queueFlags;
-                p.queue_count = st->queues[i].queueCount;
-                p.timestamp_valid_bits = st->queues[i].timestampValidBits;
+                // Expose only queue capabilities supported end-to-end by pntvk (no compute/sparse/protected/timestamps yet).
+                p.queue_flags = st->queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT);
+                p.queue_count = std::min<u32>(st->queues[i].queueCount, 1u);
+                p.timestamp_valid_bits = 0u;
                 p.min_image_transfer_granularity[0] = st->queues[i].minImageTransferGranularity.width;
                 p.min_image_transfer_granularity[1] = st->queues[i].minImageTransferGranularity.height;
                 p.min_image_transfer_granularity[2] = st->queues[i].minImageTransferGranularity.depth;
@@ -615,6 +774,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
             p.bitmask_hi = 0;
             out.resize(sizeof(p));
             std::memcpy(out.data(), &p, sizeof(p));
+            return 0;
+        }
+        case Op::GetPhysicalDeviceFeaturesExt: {
+            auto st = physicals.get(read_handle(in, in_size));
+            if (!st) return -1;
+            out.resize(sizeof(st->ext_features));
+            std::memcpy(out.data(), &st->ext_features, sizeof(st->ext_features));
             return 0;
         }
         case Op::GetPhysicalDeviceFormatProperties: {
@@ -698,9 +864,28 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
                 return send_rep();
             }
+            bool req_swapchain_ext = false;
+            bool req_sdp_ext = false;
             for (u32 i = 0; i < req.ext_count; ++i) {
                 const char* name = req.exts[i];
-                if (!std::memchr(name, '\0', kMaxNameBytes) || std::strcmp(name, "VK_KHR_swapchain") != 0) {
+                if (!std::memchr(name, '\0', kMaxNameBytes)) {
+                    rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+                    return send_rep();
+                }
+                if (std::strcmp(name, "VK_KHR_swapchain") == 0) {
+                    if (req_swapchain_ext) {
+                        rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+                        return send_rep();
+                    }
+                    req_swapchain_ext = true;
+                } else if (std::strcmp(name, VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME) == 0 &&
+                           pd->allowed_shader_draw_params) {
+                    if (req_sdp_ext) {
+                        rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+                        return send_rep();
+                    }
+                    req_sdp_ext = true;
+                } else {
                     rep.vk_result = VK_ERROR_EXTENSION_NOT_PRESENT;
                     return send_rep();
                 }
@@ -713,6 +898,15 @@ struct VulkanDaemon final : ControlHandler, Backend {
             const u32 qcount = req.queue_count ? req.queue_count : 1u;
             if (qcount != 1u || qcount > pd->queues[qfam].queueCount ||
                 !(pd->queues[qfam].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                return send_rep();
+            }
+            if ((req.enabled_ext_flags & ~pd->ext_features.bridge_ext_flags) != 0) {
+                rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
+                return send_rep();
+            }
+            const bool enable_sdp = req_sdp_ext || ((req.enabled_ext_flags & kExtFeatShaderDrawParameters) != 0);
+            if (enable_sdp && !pd->allowed_shader_draw_params) {
                 rep.vk_result = VK_ERROR_FEATURE_NOT_PRESENT;
                 return send_rep();
             }
@@ -740,6 +934,18 @@ struct VulkanDaemon final : ControlHandler, Backend {
             dci.queueCreateInfoCount = 1;
             dci.pQueueCreateInfos = &qci;
             dci.pEnabledFeatures = features_ptr;
+            VkPhysicalDeviceVulkan11Features sdp_vk11{};
+            const char* host_exts[1] = {VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME};
+            if (enable_sdp) {
+                if (pd->host_api_version >= VK_API_VERSION_1_1) {
+                    sdp_vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+                    sdp_vk11.shaderDrawParameters = VK_TRUE;
+                    dci.pNext = &sdp_vk11;
+                } else {
+                    dci.enabledExtensionCount = 1;
+                    dci.ppEnabledExtensionNames = host_exts;
+                }
+            }
             VkDevice dev = VK_NULL_HANDLE;
             const VkResult vr = vkCreateDevice(pd->device, &dci, nullptr, &dev);
             if (vr != VK_SUCCESS || dev == VK_NULL_HANDLE) {
@@ -749,7 +955,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
             st->queue_family = qfam;
-            st->max_image_dim_2d = pd->props.limits.maxImageDimension2D ? pd->props.limits.maxImageDimension2D : 4096u;
+            st->max_image_dim_2d = pd->exposed_limits.maxImageDimension2D ? pd->exposed_limits.maxImageDimension2D : 4096u;
+            st->multi_draw_indirect = (req.has_features && (req.enabled_features_lo & (1ull << 9)) != 0);
+            st->shader_draw_parameters = enable_sdp;
+            st->max_draw_indirect_count = st->multi_draw_indirect ? pd->exposed_limits.maxDrawIndirectCount : 1u;
             st->memory = pd->memory;
             st->surface_formats = pd->surface_formats;
             vkGetDeviceQueue(dev, qfam, 0, &st->queue);
@@ -873,6 +1082,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->device = dev->device;
             st->buffer = buf;
             st->size = req.size;
+            st->usage = req.usage;
             const u64 h = buffers.insert(std::move(st));
             if (!h) {
                 vkDestroyBuffer(dev->device, buf, nullptr);
@@ -1549,6 +1759,36 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (!cs || cs->owner_device != req.device) return -1;
             vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
                              req.first_instance);
+            return 0;
+        }
+        case Op::CmdDrawIndirect:
+        case Op::CmdDrawIndexedIndirect: {
+            if (in_size < sizeof(CmdDrawIndirectReq)) return -1;
+            CmdDrawIndirectReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto dev = devices.get(req.device);
+            auto cs = command_buffers.get(req.cmd);
+            auto buf = buffers.get(req.buffer);
+            if (!dev || !cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
+            if ((buf->usage & kVkBufferUsageIndirectBufferBit) == 0 || (req.offset & 3u) != 0) return -1;
+            if (req.draw_count == 0) {
+                return req.offset <= buf->size ? 0 : -1;
+            }
+            const u64 cmd_size = (op == Op::CmdDrawIndirect) ? 16ull : 20ull;
+            if (req.draw_count > 1u) {
+                if (!dev->multi_draw_indirect || req.draw_count > dev->max_draw_indirect_count) return -1;
+                if (req.stride < cmd_size || (req.stride & 3u) != 0) return -1;
+            }
+            if (req.offset > buf->size || cmd_size > buf->size - req.offset) return -1;
+            if (req.draw_count > 1u) {
+                const u64 last_span = static_cast<u64>(req.draw_count - 1u) * static_cast<u64>(req.stride);
+                if (last_span > buf->size - req.offset - cmd_size) return -1;
+            }
+            if (op == Op::CmdDrawIndirect) {
+                vkCmdDrawIndirect(cs->cmd, buf->buffer, req.offset, req.draw_count, req.stride);
+            } else {
+                vkCmdDrawIndexedIndirect(cs->cmd, buf->buffer, req.offset, req.draw_count, req.stride);
+            }
             return 0;
         }
         case Op::QueueSubmit: {

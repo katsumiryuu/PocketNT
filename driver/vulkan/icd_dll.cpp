@@ -20,6 +20,7 @@
 #include "../common/protocol.hpp"
 #include "../common/vk_protocol.hpp"
 #include "icd_client.hpp"
+#include "vk_features_abi.hpp"
 #include "vk_limits_abi.hpp"
 
 namespace {
@@ -45,11 +46,14 @@ constexpr VkResult VK_ERROR_EXTENSION_NOT_PRESENT = -7;
 constexpr VkResult VK_ERROR_FEATURE_NOT_PRESENT = -8;
 constexpr VkResult VK_ERROR_INCOMPATIBLE_DRIVER = -9;
 
-constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES = 49u;
-constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES = 51u;
-constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES = 53u;
-constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000u;
-constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT = 1000286000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES = pntvk::abi::kSTypeVulkan11Features;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES = pntvk::abi::kSTypeVulkan12Features;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES = pntvk::abi::kSTypeVulkan13Features;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = pntvk::abi::kSTypeFeatures2;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES =
+    pntvk::abi::kSTypeShaderDrawParametersFeatures;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT =
+    pntvk::abi::kSTypeRobustness2FeaturesExt;
 
 constexpr uint32_t kIcdMagic = 0x01CDC0DEu;
 constexpr uint32_t kSupportedIcdVersion = 5;
@@ -373,16 +377,8 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice pd
     *pCount = copy;
 }
 
-struct VkBaseInStructureAbi {
-    uint32_t sType;
-    const VkBaseInStructureAbi* pNext;
-};
-
-struct VkPhysicalDeviceFeatures2Abi {
-    uint32_t sType;
-    void* pNext;
-    VkPhysicalDeviceFeatures features;
-};
+using VkBaseInStructureAbi = pntvk::abi::VkBaseInStructureAbi;
+using VkPhysicalDeviceFeatures2Abi = pntvk::abi::VkPhysicalDeviceFeatures2Abi;
 
 struct VkDeviceQueueCreateInfoAbi {
     uint32_t sType;
@@ -446,28 +442,79 @@ VkResult VKAPI_CALL pnt_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreate
             std::memcpy(req.exts[i], name, len + 1);
         }
 
-        const VkPhysicalDeviceFeatures* feats = ci->pEnabledFeatures;
-        for (auto* p = reinterpret_cast<const VkBaseInStructureAbi*>(ci->pNext); p; p = p->pNext) {
-            switch (p->sType) {
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
-                if (ci->pEnabledFeatures) return VK_ERROR_INITIALIZATION_FAILED;
-                feats = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(p)->features;
-                break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
-                if (any_bool_set(p, 12u)) return VK_ERROR_FEATURE_NOT_PRESENT;
-                break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
-                if (any_bool_set(p, 47u)) return VK_ERROR_FEATURE_NOT_PRESENT;
-                break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
-                if (any_bool_set(p, 15u)) return VK_ERROR_FEATURE_NOT_PRESENT;
-                break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
-                if (any_bool_set(p, 3u)) return VK_ERROR_FEATURE_NOT_PRESENT;
-                break;
-            default:
-                break;
-            }
+        const pntvk::abi::VkPhysicalDeviceFeaturesAbi* feats =
+            reinterpret_cast<const pntvk::abi::VkPhysicalDeviceFeaturesAbi*>(ci->pEnabledFeatures);
+        bool saw_vk11 = false;
+        bool saw_sdp = false;
+        VkResult pnext_err = VK_SUCCESS;
+        const bool walk_ok = pntvk::abi::walk_pnext(
+            reinterpret_cast<const VkBaseInStructureAbi*>(ci->pNext),
+            [&](const VkBaseInStructureAbi* p) -> bool {
+                switch (p->sType) {
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+                    if (ci->pEnabledFeatures) {
+                        pnext_err = VK_ERROR_INITIALIZATION_FAILED;
+                        return false;
+                    }
+                    feats = &reinterpret_cast<const VkPhysicalDeviceFeatures2Abi*>(p)->features;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                    if (saw_sdp) {
+                        pnext_err = VK_ERROR_INITIALIZATION_FAILED;
+                        return false;
+                    }
+                    saw_vk11 = true;
+                    const auto* vk11 = reinterpret_cast<const pntvk::abi::VkPhysicalDeviceVulkan11FeaturesAbi*>(p);
+                    for (uint32_t i = 0; i < 12u; ++i) {
+                        if (vk11->fields[i] == 0) continue;
+                        if (i == 11u) {
+                            req.enabled_ext_flags |= pntvk::kExtFeatShaderDrawParameters;
+                        } else {
+                            pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
+                    if (saw_vk11) {
+                        pnext_err = VK_ERROR_INITIALIZATION_FAILED;
+                        return false;
+                    }
+                    saw_sdp = true;
+                    const auto* sdp =
+                        reinterpret_cast<const pntvk::abi::VkPhysicalDeviceShaderDrawParametersFeaturesAbi*>(p);
+                    if (sdp->shaderDrawParameters != 0) {
+                        req.enabled_ext_flags |= pntvk::kExtFeatShaderDrawParameters;
+                    }
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+                    if (any_bool_set(p, 47u)) {
+                        pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                        return false;
+                    }
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                    if (any_bool_set(p, 15u)) {
+                        pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                        return false;
+                    }
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
+                    if (any_bool_set(p, 3u)) {
+                        pnext_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                        return false;
+                    }
+                    break;
+                default:
+                    // Per Vulkan specification, ignore unrecognized pNext structures untouched.
+                    break;
+                }
+                return true;
+            });
+        if (!walk_ok) {
+            return pnext_err != VK_SUCCESS ? pnext_err : VK_ERROR_INITIALIZATION_FAILED;
         }
         if (feats) {
             req.has_features = 1;
@@ -1312,6 +1359,26 @@ void VKAPI_CALL pnt_vkCmdDrawIndexed(VkInstance cmd, uint32_t idxCount, uint32_t
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
         pntvk::CmdDrawIndexedReq req{obj->owner_device, obj->remote_handle, idxCount, instCount, firstIdx, vtxOff, firstInst, 0};
         (void)c->cmd_draw_indexed(req);
+    }
+}
+
+void VKAPI_CALL pnt_vkCmdDrawIndirect(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, uint32_t drawCount,
+                                      uint32_t stride) {
+    if (!cmd || !buffer) return;
+    if (pntvk::IcdClient* c = get_client()) {
+        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+        pntvk::CmdDrawIndirectReq req{obj->owner_device, obj->remote_handle, buffer, offset, drawCount, stride};
+        (void)c->cmd_draw_indirect(req);
+    }
+}
+
+void VKAPI_CALL pnt_vkCmdDrawIndexedIndirect(VkInstance cmd, uint64_t buffer, VkDeviceSize offset, uint32_t drawCount,
+                                             uint32_t stride) {
+    if (!cmd || !buffer) return;
+    if (pntvk::IcdClient* c = get_client()) {
+        auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
+        pntvk::CmdDrawIndirectReq req{obj->owner_device, obj->remote_handle, buffer, offset, drawCount, stride};
+        (void)c->cmd_draw_indexed_indirect(req);
     }
 }
 
@@ -2204,7 +2271,57 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysic
 
 void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2Abi* pFeatures) {
     if (!pFeatures) return;
-    pnt_vkGetPhysicalDeviceFeatures(pd, &pFeatures->features);
+    std::memset(&pFeatures->features, 0, sizeof(pFeatures->features));
+    pntvk::IcdClient* c = get_client();
+    if (!c || !pd) return;
+    pntvk::PhysicalDeviceFeaturesExtPayload ef{};
+    if (!c->get_physical_device_features_ext(handle_of(pd), ef)) return;
+    for (uint32_t i = 0; i < 55u; ++i) {
+        pFeatures->features.fields[i] = (ef.bridge_core_lo & (1ull << i)) ? 1u : 0u;
+    }
+    (void)pntvk::abi::walk_pnext(
+        reinterpret_cast<pntvk::abi::VkBaseOutStructureAbi*>(pFeatures->pNext),
+        [&](pntvk::abi::VkBaseOutStructureAbi* node) -> bool {
+            switch (node->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                auto* vk11 = reinterpret_cast<pntvk::abi::VkPhysicalDeviceVulkan11FeaturesAbi*>(node);
+                for (uint32_t i = 0; i < 12u; ++i) {
+                    vk11->fields[i] = (ef.bridge_vk11 & (1ull << i)) ? 1u : 0u;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                auto* vk12 = reinterpret_cast<pntvk::abi::VkPhysicalDeviceVulkan12FeaturesAbi*>(node);
+                for (uint32_t i = 0; i < 47u; ++i) {
+                    vk12->fields[i] = (ef.bridge_vk12 & (1ull << i)) ? 1u : 0u;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+                auto* vk13 = reinterpret_cast<pntvk::abi::VkPhysicalDeviceVulkan13FeaturesAbi*>(node);
+                for (uint32_t i = 0; i < 15u; ++i) {
+                    vk13->fields[i] = (ef.bridge_vk13 & (1ull << i)) ? 1u : 0u;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
+                auto* sdp = reinterpret_cast<pntvk::abi::VkPhysicalDeviceShaderDrawParametersFeaturesAbi*>(node);
+                sdp->shaderDrawParameters = (ef.bridge_ext_flags & pntvk::kExtFeatShaderDrawParameters) ? 1u : 0u;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
+                auto* rob2 = reinterpret_cast<pntvk::abi::VkPhysicalDeviceRobustness2FeaturesExtAbi*>(node);
+                for (uint32_t i = 0; i < 3u; ++i) {
+                    rob2->fields[i] = (ef.bridge_rob2 & (1ull << i)) ? 1u : 0u;
+                }
+                break;
+            }
+            default:
+                // Per Vulkan specification, leave unrecognized pNext structures completely untouched.
+                break;
+            }
+            return true;
+        });
 }
 
 void VKAPI_CALL pnt_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2Abi* pMem) {
@@ -2455,6 +2572,10 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDraw);
     if (std::strcmp(name, "vkCmdDrawIndexed") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDrawIndexed);
+    if (std::strcmp(name, "vkCmdDrawIndirect") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDrawIndirect);
+    if (std::strcmp(name, "vkCmdDrawIndexedIndirect") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDrawIndexedIndirect);
     if (std::strcmp(name, "vkQueueSubmit") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueSubmit);
     if (std::strcmp(name, "vkCmdCopyImageToBuffer") == 0)
