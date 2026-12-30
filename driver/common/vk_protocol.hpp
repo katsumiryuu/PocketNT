@@ -55,6 +55,7 @@ struct Escape {
         QueryInfo = 5,
         Disconnect = 6,
         Query = 7,
+        SurfaceSize = 8,
     };
     u32 magic = kMagic;
     u32 op = 0;

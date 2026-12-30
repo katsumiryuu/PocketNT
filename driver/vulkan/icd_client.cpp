@@ -484,6 +484,20 @@ bool IcdClient::cmd_set_scissor(const CmdSetScissorReq& req) {
     return query(Op::CmdSetScissor, &req, sizeof(req), nullptr, 0, nullptr);
 }
 
+bool IcdClient::get_surface_size(u64 hwnd, u32& out_w, u32& out_h) {
+    out_w = 0;
+    out_h = 0;
+    if (!escape_ || !hwnd) return false;
+    Escape e{};
+    e.magic = Escape::kMagic;
+    e.op = Escape::SurfaceSize;
+    e.p = hwnd;
+    if (escape_(e) != 0) return false;
+    out_w = e.a;
+    out_h = e.b;
+    return true;
+}
+
 bool IcdClient::create_win32_surface(u64 instance, u64 hwnd, u64& out_surface) {
     out_surface = 0;
     if (!instance || !hwnd) return false;

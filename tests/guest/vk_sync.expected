@@ -1,0 +1,14 @@
+extent 320x240: 1
+reject layers>1: 1
+swapchain init: 0
+reject destroy sw img: 1
+reject multi-wait-sem: 1
+multiframe reuse: 0
+abandoned cb safe: 0
+pool reset: 0
+rerecord+restore: 0
+resize extents: 1
+resize stress: 0
+second cycle: 0
+done
+[exit 0]

@@ -48,6 +48,7 @@ struct LogicalDeviceState {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     u32 queue_family = 0;
+    u32 max_image_dim_2d = 4096;
     VkPhysicalDeviceMemoryProperties memory{};
 };
 
@@ -267,6 +268,7 @@ struct CommandPoolState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
+    u64 reset_gen = 1;
 };
 
 struct RenderPassState {
@@ -295,13 +297,21 @@ struct PipelineState {
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
 
+struct PendingLayoutOp {
+    u64 image = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+};
+
 struct CommandBufferState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
+    u64 pool_handle = 0;
+    u64 pool_gen = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     u64 active_fb = 0;
     u64 active_rp = 0;
+    std::vector<PendingLayoutOp> pending_layouts;
 };
 
 struct SamplerState {
@@ -564,6 +574,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
             st->queue_family = qfam;
+            st->max_image_dim_2d = pd->props.limits.maxImageDimension2D ? pd->props.limits.maxImageDimension2D : 4096u;
             st->memory = pd->memory;
             vkGetDeviceQueue(dev, qfam, 0, &st->queue);
             const u64 dh = devices.insert(std::move(st));
@@ -1010,7 +1021,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto st = command_pools.get(req.pool);
             if (!st || st->owner_device != req.device) return -1;
-            return vkResetCommandPool(st->device, st->pool, req.flags) == VK_SUCCESS ? 0 : -1;
+            if (vkResetCommandPool(st->device, st->pool, req.flags) != VK_SUCCESS) return -1;
+            ++st->reset_gen;
+            return 0;
         }
         case Op::CreateRenderPass: {
             if (in_size < sizeof(CreateRenderPassReq)) return -1;
@@ -1068,6 +1081,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto rps = render_passes.get(req.render_pass);
             auto ivs = image_views.get(req.color_view);
             if (!rps || !ivs || rps->owner_device != req.device || ivs->owner_device != req.device) return -1;
+            if (!ivs->image || !images.get(ivs->image)) return -1;
             if (!req.width || !req.height || !req.layers) return -1;
             VkFramebufferCreateInfo fci{};
             fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -1244,6 +1258,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = ps->device;
             st->pool = ps->pool;
+            st->pool_handle = req.command_pool;
+            st->pool_gen = ps->reset_gen;
             st->cmd = cmd;
             const u64 h = command_buffers.insert(std::move(st));
             if (!h) { vkFreeCommandBuffers(ps->device, ps->pool, 1, &cmd); return -1; }
@@ -1273,6 +1289,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
             st->active_fb = 0;
             st->active_rp = 0;
+            st->pending_layouts.clear();
+            if (auto ps = command_pools.get(st->pool_handle)) st->pool_gen = ps->reset_gen;
             return 0;
         }
         case Op::EndCommandBuffer: {
@@ -1318,10 +1336,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 auto rps = render_passes.get(cs->active_rp);
                 if (fbs && rps && fbs->color_image) {
                     if (auto img = images.get(fbs->color_image); img && img->swapchain_id) {
-                        if (auto sw = swapchains.get(img->swapchain_id)) {
-                            if (img->swapchain_index < sw->image_layouts.size())
-                                sw->image_layouts[img->swapchain_index] = rps->final_layout;
-                        }
+                        cs->pending_layouts.push_back({fbs->color_image, rps->final_layout});
                     }
                 }
             }
@@ -1392,7 +1407,20 @@ struct VulkanDaemon final : ControlHandler, Backend {
             si.pCommandBuffers = &cs->cmd;
             si.signalSemaphoreCount = sig_sem ? 1 : 0;
             si.pSignalSemaphores = sig_sem ? &sig_sem : nullptr;
-            return vkQueueSubmit(dev->queue, 1, &si, fence) == VK_SUCCESS ? 0 : -1;
+            if (vkQueueSubmit(dev->queue, 1, &si, fence) != VK_SUCCESS) return -1;
+            auto ps = command_pools.get(cs->pool_handle);
+            if (ps && cs->pool_gen == ps->reset_gen) {
+                for (const auto& op_layout : cs->pending_layouts) {
+                    if (auto img = images.get(op_layout.image); img && img->swapchain_id) {
+                        if (auto sw = swapchains.get(img->swapchain_id); sw && img->swapchain_index < sw->image_layouts.size()) {
+                            sw->image_layouts[img->swapchain_index] = op_layout.layout;
+                        }
+                    }
+                }
+            } else {
+                cs->pending_layouts.clear();
+            }
+            return 0;
         }
         case Op::CmdCopyImageToBuffer: {
             if (in_size < sizeof(CmdCopyImageToBufferReq)) return -1;
@@ -1537,6 +1565,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto dev = devices.get(req.device);
             auto surf = surfaces.get(req.surface);
             if (!dev || !surf) return -1;
+            if (req.width > dev->max_image_dim_2d || req.height > dev->max_image_dim_2d) return -1;
 
             auto sw = std::make_shared<SwapchainState>();
             sw->owner_device = req.device;
@@ -1700,6 +1729,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto dev = devices.get(req.device);
             auto sw = swapchains.get(req.swapchain);
             if (!dev || !sw || sw->owner_device != req.device || sw->image_handles.empty()) return -1;
+            if (sw->present_inflight) {
+                if (vkGetFenceStatus(sw->device, sw->present_fence) != VK_SUCCESS) return -1;
+                sw->present_inflight = false;
+            }
             if (req.semaphore || req.fence) {
                 VkSemaphore sem = VK_NULL_HANDLE;
                 VkFence fen = VK_NULL_HANDLE;
@@ -1719,8 +1752,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 si.pSignalSemaphores = sem ? &sem : nullptr;
                 if (vkQueueSubmit(dev->queue, 1, &si, fen) != VK_SUCCESS) return -1;
             }
-            const u32 idx = sw->next_index % static_cast<u32>(sw->image_handles.size());
-            sw->next_index = idx + 1;
+            const u32 count = static_cast<u32>(sw->image_handles.size());
+            const u32 idx = sw->next_index % count;
+            sw->next_index = (idx + 1u) % count;
             out.resize(sizeof(u32));
             std::memcpy(out.data(), &idx, sizeof(idx));
             return 0;
@@ -1757,7 +1791,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
                                                  : VK_IMAGE_LAYOUT_UNDEFINED;
             VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkAccessFlags src_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
+            if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                src_access = 0;
+            } else if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
                 src_stage |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
                 src_access |= VK_ACCESS_SHADER_WRITE_BIT;
             }
@@ -1828,6 +1865,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             sw->present_inflight = true;
             if (vkWaitForFences(sw->device, 1, &sw->present_fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return -1;
             sw->present_inflight = false;
+            if (req.image_index < sw->image_layouts.size()) {
+                sw->image_layouts[req.image_index] = restore_layout ? old_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            }
 
             if (!sw->staging_coherent) {
                 VkMappedMemoryRange range{};
@@ -1838,9 +1878,6 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (vkInvalidateMappedMemoryRanges(sw->device, 1, &range) != VK_SUCCESS) return -1;
             }
             std::memcpy(sw->present_map, sw->staging_ptr, static_cast<size_t>(sw->frame_bytes));
-            if (req.image_index < sw->image_layouts.size()) {
-                sw->image_layouts[req.image_index] = restore_layout ? old_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            }
             return 0;
         }
         case Op::CreateSampler: {
@@ -2150,9 +2187,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             vkCmdPipelineBarrier(cs->cmd, src_stage, dst_stage, 0,
                                  0, nullptr, 0, nullptr, 1, &barrier);
             if (img->swapchain_id) {
-                if (auto sw = swapchains.get(img->swapchain_id)) {
-                    if (img->swapchain_index < sw->image_layouts.size()) sw->image_layouts[img->swapchain_index] = barrier.newLayout;
-                }
+                cs->pending_layouts.push_back({req.image, barrier.newLayout});
             }
             return 0;
         }

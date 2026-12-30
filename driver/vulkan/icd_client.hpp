@@ -110,7 +110,8 @@ public:
     bool cmd_set_viewport(const CmdSetViewportReq& req);
     bool cmd_set_scissor(const CmdSetScissorReq& req);
 
-    // Win32 surface and swapchain lifecycle (offscreen-backed until window blit hook is wired).
+    // Win32 surface and swapchain lifecycle (offscreen-backed, blitted to win32k on QueuePresent).
+    bool get_surface_size(u64 hwnd, u32& out_w, u32& out_h);
     bool create_win32_surface(u64 instance, u64 hwnd, u64& out_surface);
     bool destroy_surface(u64 instance, u64 surface);
     bool create_swapchain(const CreateSwapchainReq& req, u64& out_swapchain);

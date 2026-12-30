@@ -370,6 +370,23 @@ NTSTATUS vk_query(Escape& e) {
     return status;
 }
 
+NTSTATUS vk_surface_size(Escape& e) {
+    if (!e.p) return st::INVALID_PARAMETER;
+    UserGuard lock;
+    Window* w = window(e.p);
+    if (!w || w->dead || w->destroying) return st::INVALID_PARAMETER;
+    Window* top = w->top();
+    if (!top || (top->style() & WS_MINIMIZE)) {
+        e.a = 0;
+        e.b = 0;
+        return st::SUCCESS;
+    }
+    const Rect client = w->client();
+    e.a = client.width() > 0 ? static_cast<u32>(client.width()) : 0u;
+    e.b = client.height() > 0 ? static_cast<u32>(client.height()) : 0u;
+    return st::SUCCESS;
+}
+
 }  // namespace
 
 void vulkan_shutdown() {
@@ -386,6 +403,7 @@ NTSTATUS vulkan_escape(Escape& e) {
         return st::SUCCESS;
     }
     if (e.op == Escape::QueryInfo) return vk_query_info(e);
+    if (e.op == Escape::SurfaceSize) return vk_surface_size(e);
     // Its memory stays when another thread disconnects, so what is read here once is good to the end.
     Header* header;
     {

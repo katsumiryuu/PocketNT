@@ -147,6 +147,8 @@ D3DKMTEscapeFn g_escape_fn = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;
 pntvk::IcdClient* g_client = nullptr;
 std::vector<DispatchableObject*> g_physicals;
+std::mutex g_surfaces_mu;
+std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_surface_hwnds;  // surface -> {instance, hwnd}
 
 pntvk::i32 invoke_escape(pntvk::Escape& e) {
     if (!g_escape_fn) return -1;
@@ -226,7 +228,16 @@ VkResult VKAPI_CALL pnt_vkCreateInstance(const void*, const void*, VkInstance* p
 }
 
 void VKAPI_CALL pnt_vkDestroyInstance(VkInstance instance, const void*) {
-    delete reinterpret_cast<DispatchableObject*>(instance);
+    if (!instance) return;
+    auto* inst = reinterpret_cast<DispatchableObject*>(instance);
+    {
+        std::lock_guard lk(g_surfaces_mu);
+        for (auto it = g_surface_hwnds.begin(); it != g_surface_hwnds.end();) {
+            if (it->second.first == inst->remote_handle) it = g_surface_hwnds.erase(it);
+            else ++it;
+        }
+    }
+    delete inst;
 }
 
 VkResult VKAPI_CALL pnt_vkEnumeratePhysicalDevices(VkInstance, uint32_t* pCount, VkPhysicalDevice* pDevices) {
@@ -1367,11 +1378,47 @@ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice pd
 VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, uint64_t surface,
                                                                  VkSurfaceCapabilitiesKHRAbi* pCaps) {
     if (!pd || !surface || !pCaps) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t max_dim = 4096u;
+    uint64_t hwnd = 0;
+    {
+        std::lock_guard lk(g_surfaces_mu);
+        if (auto it = g_surface_hwnds.find(surface); it != g_surface_hwnds.end()) hwnd = it->second.second;
+    }
+    pntvk::IcdClient* c = get_client();
+    if (c) {
+        pntvk::PhysicalDevicePropsPayload props{};
+        if (c->get_physical_device_properties(handle_of(pd), props) && props.max_image_dimension_2d > 0) {
+            max_dim = std::min<uint32_t>(props.max_image_dimension_2d, 8192u);
+        }
+    }
+    const uint32_t cap_dim = std::min<uint32_t>(max_dim, 4096u);
+    uint32_t cw = 0, ch = 0;
+    const bool have_size = (c && hwnd) ? c->get_surface_size(hwnd, cw, ch) : false;
+
     pCaps->minImageCount = 2;
     pCaps->maxImageCount = pntvk::kMaxSwapchainImages;
-    pCaps->currentExtent = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    pCaps->minImageExtent = {1, 1};
-    pCaps->maxImageExtent = {16384, 16384};
+    if (have_size && (cw == 0 || ch == 0)) {
+        // Minimized or zero-sized window: report 0x0 per Vulkan Win32 surface rules.
+        pCaps->currentExtent = {0, 0};
+        pCaps->minImageExtent = {0, 0};
+        pCaps->maxImageExtent = {0, 0};
+    } else if (have_size) {
+        const uint32_t ew = std::min<uint32_t>(cw, max_dim);
+        const uint32_t eh = std::min<uint32_t>(ch, max_dim);
+        uint32_t max_w = std::max<uint32_t>(cap_dim, ew);
+        uint32_t max_h = std::max<uint32_t>(cap_dim, eh);
+        if (static_cast<uint64_t>(max_w) * max_h * 4ull > pntvk::kMaxSwapchainFrameBytes) {
+            max_w = ew;
+            max_h = eh;
+        }
+        pCaps->currentExtent = {ew, eh};
+        pCaps->minImageExtent = {1, 1};
+        pCaps->maxImageExtent = {max_w, max_h};
+    } else {
+        pCaps->currentExtent = {0xFFFFFFFFu, 0xFFFFFFFFu};
+        pCaps->minImageExtent = {1, 1};
+        pCaps->maxImageExtent = {cap_dim, cap_dim};
+    }
     pCaps->maxImageArrayLayers = 1;
     pCaps->supportedTransforms = 1;      // VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
     pCaps->currentTransform = 1;         // VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
@@ -1422,15 +1469,24 @@ VkResult VKAPI_CALL pnt_vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* inst = reinterpret_cast<DispatchableObject*>(instance);
+    const uint64_t hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ci->hwnd));
     pntvk::u64 h = 0;
-    if (!c->create_win32_surface(inst->remote_handle, reinterpret_cast<uintptr_t>(ci->hwnd), h))
+    if (!c->create_win32_surface(inst->remote_handle, hwnd, h))
         return VK_ERROR_INITIALIZATION_FAILED;
+    {
+        std::lock_guard lk(g_surfaces_mu);
+        g_surface_hwnds[h] = {inst->remote_handle, hwnd};
+    }
     *pSurface = h;
     return VK_SUCCESS;
 }
 
 void VKAPI_CALL pnt_vkDestroySurfaceKHR(VkInstance instance, uint64_t surface, const void*) {
     if (!instance || !surface) return;
+    {
+        std::lock_guard lk(g_surfaces_mu);
+        g_surface_hwnds.erase(surface);
+    }
     if (pntvk::IcdClient* c = get_client()) {
         auto* inst = reinterpret_cast<DispatchableObject*>(instance);
         (void)c->destroy_surface(inst->remote_handle, surface);
@@ -1439,7 +1495,8 @@ void VKAPI_CALL pnt_vkDestroySurfaceKHR(VkInstance instance, uint64_t surface, c
 
 VkResult VKAPI_CALL pnt_vkCreateSwapchainKHR(VkInstance device, const VkSwapchainCreateInfoKHRAbi* ci,
                                              const void*, uint64_t* pSwapchain) {
-    if (!device || !ci || !pSwapchain || !ci->surface || !ci->imageExtent.width || !ci->imageExtent.height)
+    if (!device || !ci || !pSwapchain || !ci->surface || !ci->imageExtent.width || !ci->imageExtent.height ||
+        ci->imageArrayLayers > 1)
         return VK_ERROR_INITIALIZATION_FAILED;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
@@ -1495,10 +1552,22 @@ VkResult VKAPI_CALL pnt_vkAcquireNextImageKHR(VkInstance device, uint64_t swapch
 VkResult VKAPI_CALL pnt_vkQueuePresentKHR(VkInstance queue, const VkPresentInfoKHRAbi* pi) {
     if (!queue || !pi || !pi->swapchainCount || !pi->pSwapchains || !pi->pImageIndices)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (pi->waitSemaphoreCount && !pi->pWaitSemaphores) {
+        if (pi->pResults) {
+            for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pi->waitSemaphoreCount > 1) {
+        if (pi->pResults) {
+            for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
-    const uint64_t wait_sem = (pi->waitSemaphoreCount && pi->pWaitSemaphores) ? pi->pWaitSemaphores[0] : 0;
+    const uint64_t wait_sem = pi->waitSemaphoreCount ? pi->pWaitSemaphores[0] : 0;
     for (uint32_t i = 0; i < pi->swapchainCount; ++i) {
         pntvk::QueuePresentReq req{qobj->remote_handle, pi->pSwapchains[i], pi->pImageIndices[i], 0, i == 0 ? wait_sem : 0};
         const VkResult r = c->queue_present(req) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
