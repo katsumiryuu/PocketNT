@@ -22,8 +22,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.IntBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -112,12 +110,30 @@ final class Link {
     private volatile LocalSocket socket;
     private final Object connected = new Object();
 
-    private IntBuffer shared;
+    private static final int POOL = 3;
+    private static final android.graphics.ColorMatrixColorFilter BGRA_SWAP =
+            new android.graphics.ColorMatrixColorFilter(new float[] {
+                    0, 0, 1, 0, 0,
+                    0, 1, 0, 0, 0,
+                    1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 255
+            });
+    private static final Paint SRC_PAINT = new Paint();
+    private static final ThreadLocal<Paint> DRAW_PAINT = ThreadLocal.withInitial(Paint::new);
+
+    static {
+        SRC_PAINT.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC));
+    }
+
+    private ByteBuffer sharedBytes;
+    private final Bitmap[] pool = new Bitmap[POOL];
+    private final Rect[] changedSince = {new Rect(), new Rect(), new Rect()};
+    private int curIdx;
     private volatile Bitmap frame;
-    private Bitmap next;  // the picture before that; the next change goes into it, so that it need not wait for a view that draws
-    private Rect last = new Rect();  // what changed between the two
-    private int stride;
-    private int[] row = new int[0];
+    private ByteBuffer patchBytes;
+    private Bitmap patch;
+    private int strideBytes;
+    private int frameW, frameH;
 
     Link(String name, long window, int width, int height, Listener listener) {
         this.name = name;
@@ -257,18 +273,23 @@ final class Link {
         try (FileInputStream f = new FileInputStream(fd)) {
             Buffer all = f.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, v[3] + (long) v[2] * v[1]);
             all.position(v[3]);
-            shared = ((ByteBuffer) all).slice().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+            sharedBytes = ((ByteBuffer) all).slice();
         } finally {
             try {
                 Os.close(fd);
             } catch (ErrnoException ignored) {
             }
         }
-        stride = v[2] / 4;
-        // What is in the memory can be of another size still. All of it is drawn next, and shown then.
-        next = blank(v[0], v[1]);
-        frame = blank(v[0], v[1]);
-        last = new Rect();
+        frameW = v[0];
+        frameH = v[1];
+        strideBytes = v[2];
+        for (int i = 0; i < POOL; i++) {
+            pool[i] = blank(frameW, frameH);
+            changedSince[i].setEmpty();
+        }
+        curIdx = 0;
+        frame = pool[0];
+        patch = null;
     }
 
     private static Bitmap blank(int w, int h) {
@@ -384,40 +405,76 @@ final class Link {
         });
         taken.setAsynchronous(true);  // the next frame does not hold it up
         MAIN.sendMessage(taken);
-        canvas.drawBitmap(frame, null, to, paint);
+        Paint p = DRAW_PAINT.get();
+        if (paint != null) p.set(paint);
+        else p.reset();
+        p.setColorFilter(BGRA_SWAP);
+        canvas.drawBitmap(frame, null, to, p);
     }
 
-    /** Copies a part of the shared frame into the bitmap that is not shown, and shows that. */
+    /** Copies a part of the shared raw BGRA frame into an idle pooled bitmap without CPU R/B swizzling, and shows it. */
     private void copy(int x, int y, int w, int h) {
-        if (shared == null || frame == null || w <= 0 || h <= 0) return;
-        // Not copyPixelsFromBuffer: Windows has blue in the lowest byte, a bitmap red, and setPixels swaps them. The highest
-        // byte may be anything, since the bitmap has no alpha.
-        int needed = w * h;
-        if (row.length < needed) row = new int[needed];
-        for (int j = 0; j < h; j++) {
-            shared.position((y + j) * stride + x);
-            shared.get(row, j * w, w);
+        if (sharedBytes == null || frame == null || w <= 0 || h <= 0) return;
+        if (x < 0 || y < 0 || x + w > frameW || y + h > frameH) return;
+        final boolean full = x == 0 && y == 0 && w == frameW && h == frameH && w * 4 == strideBytes;
+        final int rowBytes = w * 4;
+        final int needed = rowBytes * h;
+        final Rect changed = new Rect(x, y, x + w, y + h);
+
+        if (!full) {
+            if (patchBytes == null || patchBytes.capacity() < needed) patchBytes = ByteBuffer.allocateDirect(needed);
+            patchBytes.clear();
+            for (int j = 0; j < h; j++) {
+                int off = (y + j) * strideBytes + x * 4;
+                sharedBytes.limit(off + rowBytes);
+                sharedBytes.position(off);
+                patchBytes.put(sharedBytes);
+            }
+            sharedBytes.clear();
+            patchBytes.flip();
+            send("g");  // the host waits for it before it draws the next picture into the same memory
         }
-        send("g");  // the host waits for it before it draws the next picture into the same memory
-        Rect changed = new Rect(x, y, x + w, y + h);
+
+        int nextIdx;
+        Bitmap target;
         synchronized (DRAWN) {
+            nextIdx = (curIdx + 1) % POOL;
+            if (DRAWN.contains(pool[nextIdx])) {
+                int alt = (curIdx + 2) % POOL;
+                if (!DRAWN.contains(pool[alt])) nextIdx = alt;
+            }
+            target = pool[nextIdx];
             try {
-                while (DRAWN.contains(next)) DRAWN.wait();
+                while (DRAWN.contains(target)) DRAWN.wait();
             } catch (InterruptedException e) {
+                if (full) send("g");
                 return;
             }
-            if (!changed.contains(last)) {
-                Canvas rest = new Canvas(next);
-                rest.clipRect(last);
-                rest.clipOutRect(changed);
-                rest.drawBitmap(frame, 0, 0, null);
-            }
-            next.setPixels(row, 0, w, x, y, w, h);
         }
-        Bitmap old = frame;
-        frame = next;
-        next = old;
-        last = changed;
+
+        if (full) {
+            sharedBytes.clear();
+            target.copyPixelsFromBuffer(sharedBytes);
+            send("g");
+        } else {
+            Rect stale = changedSince[nextIdx];
+            if (!stale.isEmpty() && !changed.contains(stale)) {
+                Canvas rest = new Canvas(target);
+                rest.clipRect(stale);
+                rest.clipOutRect(changed);
+                rest.drawBitmap(pool[curIdx], 0, 0, SRC_PAINT);
+            }
+            if (patch == null || patch.getWidth() != w || patch.getHeight() != h) patch = blank(w, h);
+            patch.copyPixelsFromBuffer(patchBytes);
+            new Canvas(target).drawBitmap(patch, x, y, SRC_PAINT);
+        }
+
+        changedSince[nextIdx].setEmpty();
+        for (int i = 0; i < POOL; i++) {
+            if (i != nextIdx) changedSince[i].union(changed);
+        }
+        curIdx = nextIdx;
+        frame = target;
         listener.onFrame(frame);
     }
 

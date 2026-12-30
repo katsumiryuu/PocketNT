@@ -508,7 +508,7 @@ void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rg
     bool same = to.width() == from.width();
     Window* shown = window(dst.hwnd);
     u32 opaque = shown && shown->top()->glass ? 0xFF000000 : 0;
-    std::vector<i32> column;  // the source column of each destination column
+    thread_local std::vector<i32> column;  // the source column of each destination column
     if (!same) {
         column.resize(at.width());
         for (i32 i = 0; i < at.width(); ++i) column[i] = static_cast<i32>(i64(i) * from.width() / at.width());
@@ -519,14 +519,26 @@ void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rg
         if (r.empty()) continue;
         done = unite(done, r);
         i32 n = r.width();
+        if (same && !rgba && !opaque && r.left == 0 && at.left == 0 && from.left == 0 &&
+            n == dst.surface->width && n == frame.width && from.height() == at.height() &&
+            (!dst.surface->dib_bits || dst.surface->shadow || (!dst.surface->bottom_up && dst.surface->dib_stride == u32(n) * 4)) &&
+            (!frame.dib_bits || frame.shadow || (!frame.bottom_up && frame.dib_stride == u32(n) * 4))) {
+            std::memcpy(dst.surface->row(r.top), frame.row(from.top + (r.top - at.top)), size_t(r.height()) * size_t(n) * 4);
+            continue;
+        }
         for (i32 y = r.top; y < r.bottom; ++y) {
             u32* __restrict out = dst.surface->row(y) + r.left;
             const u32* __restrict in = frame.row(from.top + static_cast<i32>(i64(y - at.top) * from.height() / at.height())) + from.left;
             if (same) {
                 in += r.left - at.left;
-                if (!rgba && opaque)
-                    for (i32 i = 0; i < n; ++i) out[i] = in[i] | opaque;
-                else if (!rgba) std::memcpy(out, in, size_t(n) * 4);
+                if (!rgba && opaque) {
+                    i32 i = 0;
+#if defined(__ARM_NEON)
+                    const uint32x4_t v_op = vdupq_n_u32(opaque);
+                    for (; i + 4 <= n; i += 4) vst1q_u32(out + i, vorrq_u32(vld1q_u32(in + i), v_op));
+#endif
+                    for (; i < n; ++i) out[i] = in[i] | opaque;
+                } else if (!rgba) std::memcpy(out, in, size_t(n) * 4);
                 else swap_rb_row(out, in, n, opaque);
                 continue;
             }
