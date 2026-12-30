@@ -68,11 +68,27 @@ jobs:
           sudo chmod +x /usr/local/bin/zig && zig version
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-37.0" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-      - name: Make a key to sign with
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.POCKETNT_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.POCKETNT_KS_PASS }}
+          KS_ALIAS: ${{ secrets.POCKETNT_KS_ALIAS }}
+          KEY_PASS: ${{ secrets.POCKETNT_KEY_PASS }}
         run: |
           mkdir -p ~/.android
-          keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
-            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Android Debug"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            printf '%s' "$KS_B64" | base64 -d > ~/.android/pocketnt-update.jks
+            chmod 600 ~/.android/pocketnt-update.jks
+            echo "POCKETNT_KEYSTORE=$HOME/.android/pocketnt-update.jks" >> "$GITHUB_ENV"
+            echo "POCKETNT_KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+            echo "POCKETNT_KS_ALIAS=${KS_ALIAS:-pocketnt}" >> "$GITHUB_ENV"
+            echo "POCKETNT_KEY_PASS=${KEY_PASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "[sign] Using persistent repository keystore secret"
+          else
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Android Debug"
+            echo "[sign] Using ephemeral debug keystore (no secret configured)"
+          fi
       - name: Build
         run: ./scripts/build_apk.sh
       - uses: actions/upload-artifact@v4
