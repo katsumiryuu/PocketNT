@@ -1529,6 +1529,7 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
 
 #include "submit_guest.inc"
 #include "query_guest.inc"
+#include "dependency_guest.inc"
 
 struct VkWin32SurfaceCreateInfoKHRAbi {
     uint32_t sType;
@@ -2578,6 +2579,28 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyQueryPoolResults);
     if (!std::strcmp(name, "vkGetQueryPoolResults"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetQueryPoolResults);
+    if (!std::strcmp(name, "vkQueueSubmit2") || !std::strcmp(name, "vkQueueSubmit2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkQueueSubmit2);
+    if (!std::strcmp(name, "vkCmdWriteTimestamp2") || !std::strcmp(name, "vkCmdWriteTimestamp2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdWriteTimestamp2);
+    if (!std::strcmp(name, "vkCmdPipelineBarrier2") || !std::strcmp(name, "vkCmdPipelineBarrier2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPipelineBarrier2);
+    if (!std::strcmp(name, "vkCreateEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateEvent);
+    if (!std::strcmp(name, "vkDestroyEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyEvent);
+    if (!std::strcmp(name, "vkSetEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkSetEvent);
+    if (!std::strcmp(name, "vkResetEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetEvent);
+    if (!std::strcmp(name, "vkGetEventStatus"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetEventStatus);
+    if (!std::strcmp(name, "vkCmdSetEvent2") || !std::strcmp(name, "vkCmdSetEvent2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetEvent2);
+    if (!std::strcmp(name, "vkCmdResetEvent2") || !std::strcmp(name, "vkCmdResetEvent2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResetEvent2);
+    if (!std::strcmp(name, "vkCmdWaitEvents2") || !std::strcmp(name, "vkCmdWaitEvents2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdWaitEvents2);
     if (std::strcmp(name, "vkCreateSemaphore") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSemaphore);
     if (std::strcmp(name, "vkDestroySemaphore") == 0)

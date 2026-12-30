@@ -270,6 +270,7 @@ struct MemoryState {
 };
 
 struct ImageState {
+    u32 levels = 1, layers = 1;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
@@ -572,7 +573,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (model.vulkanMemoryModelAvailabilityVisibilityChains) ef.host_vk12 |= kMemoryChains;
                 if (sync.synchronization2) ef.host_vk13 |= kSync2;
                 ef.bridge_vk12 = ef.host_vk12 & kSupportedVk12Features;
-                ef.bridge_vk13 = 0;
+                ef.bridge_vk13 = ef.host_vk13 & kSupportedVk13Features;
                 if (!(ef.bridge_vk12 & kMemoryModel)) ef.bridge_vk12 &= ~(kMemoryScope | kMemoryChains);
                 if (ef.bridge_vk12 & kTimeline) {
                     VkPhysicalDeviceTimelineSemaphoreProperties tp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES};
@@ -696,10 +697,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
 
 #include "submit_host.inc"
 #include "query_host.inc"
+#include "dependency_host.inc"
 
     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
         out.clear();
         switch (op) {
+        case Op::Event: return event_rpc({in, in_size}, out);
+        case Op::Dependency: return dependency_rpc({in, in_size}, out);
         case Op::QueryPool: return query_pool({in, in_size}, out);
         case Op::TimelineCounter:
         case Op::TimelineSignal:
@@ -1107,6 +1111,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 for (auto& im : images.take_if(owned)) vkDestroyImage(im->device, im->image, nullptr);
                 for (auto& b : buffers.take_if(owned)) vkDestroyBuffer(b->device, b->buffer, nullptr);
                 for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
+                for (auto& e : events.take_if(owned)) vkDestroyEvent(st->device, e->event, nullptr);
                 for (auto& q : queries.take_if(owned)) vkDestroyQueryPool(st->device, q->pool, nullptr);
                 for (auto& f : fences.take_if(owned)) vkDestroyFence(f->device, f->fence, nullptr);
                 for (auto& s : semaphores.take_if(owned)) vkDestroySemaphore(s->device, s->semaphore, nullptr);
@@ -1299,6 +1304,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = dev->device;
             st->image = img;
+            st->levels = req.mip_levels;
+            st->layers = req.array_layers;
             const u64 h = images.insert(std::move(st));
             if (!h) {
                 vkDestroyImage(dev->device, img, nullptr);
