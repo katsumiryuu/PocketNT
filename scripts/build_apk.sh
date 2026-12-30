@@ -62,6 +62,9 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KS="${POCKETNT_KEYSTORE:-$HOME/.android/debug.keystore}"
-"$BT/apksigner" sign --ks "$KS" --ks-pass "pass:${POCKETNT_KS_PASS:-android}" \
+"$BT/apksigner" sign --ks "$KS" \
+  --ks-key-alias "${POCKETNT_KS_ALIAS:-androiddebugkey}" \
+  --ks-pass "pass:${POCKETNT_KS_PASS:-android}" \
+  --key-pass "pass:${POCKETNT_KEY_PASS:-${POCKETNT_KS_PASS:-android}}" \
   --out "$OUT/PocketNT.apk" "$OUT/aligned.apk"
 echo "[apk] $OUT/PocketNT.apk"
