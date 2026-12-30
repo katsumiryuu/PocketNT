@@ -174,6 +174,12 @@ int main() {
     CHECK(!vkQueueSubmit(queue, 1, &old, {}));
     wait.pValues = next;
     CHECK(!vkWaitSemaphoresKHR(dev, &wait, 2000000000ull));
+    VkSubmitInfo mixed[2] = {
+        {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 0, nullptr, 1, &binary},
+        {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &binary, stages}
+    };
+    CHECK(!vkQueueSubmit(queue, 2, mixed, {}));
+    CHECK(!vkQueueWaitIdle(queue));
     std::puts("legacy timeline array submit: ok");
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, family};
@@ -186,6 +192,11 @@ int main() {
     VkQueryPoolCreateInfo qc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2};
     VkQueryPool ts{}, occ{}, stats{};
     CHECK(!vkCreateQueryPool(dev, &qc, nullptr, &ts));
+    VkDevice foreign{};
+    CHECK(!vkCreateDevice(pd, &di, nullptr, &foreign));
+    CHECK(vkGetSemaphoreCounterValueKHR(foreign, pair[0], &value) < 0);
+    CHECK(vkGetQueryPoolResults(foreign, ts, 0, 1, sizeof(value), &value, sizeof(value), VK_QUERY_RESULT_64_BIT) < 0);
+    vkDestroyDevice(foreign, nullptr);
     qc.queryType = VK_QUERY_TYPE_OCCLUSION;
     CHECK(!vkCreateQueryPool(dev, &qc, nullptr, &occ));
     if (core.pipelineStatisticsQuery) {

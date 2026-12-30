@@ -78,7 +78,7 @@ i32 submit_batch(wire::Reader r, std::vector<u8>& out) {
     std::vector<std::shared_ptr<CommandBufferState>> submitted;
     for (u32 i = 0; i < b.count; ++i) {
         wire::Submit h{};
-        if (!r.get(h) || h.timeline > 1 ||
+        if (!r.get(h) || h.timeline > 3 ||
             (u64(h.waits) + h.signals) * sizeof(wire::Semaphore) + u64(h.commands) * sizeof(wire::Cmd) > r.left) return -1;
         auto& s = storage[i];
         bool timeline = false;
@@ -93,7 +93,7 @@ i32 submit_batch(wire::Reader r, std::vector<u8>& out) {
                     (wait ? s.wait2 : s.signal2).push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                         nullptr, sem->semaphore, p.value, p.stage, 0});
                 } else {
-                    if (sem->timeline && !h.timeline) return false;
+                    if (sem->timeline && !(h.timeline & (wait ? 1u : 2u))) return false;
                     (wait ? s.wait : s.signal).push_back(sem->semaphore);
                     (wait ? s.wait_values : s.signal_values).push_back(p.value);
                     if (wait) {

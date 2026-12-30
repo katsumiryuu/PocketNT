@@ -38,7 +38,7 @@ struct SemWait { u64 device; u32 count, any; };
 struct WaitPair { u64 semaphore, value; };
 struct Result { i32 result; u32 reserved; u64 value; };
 struct Batch { u64 device, fence; u32 count, sync2; };
-struct Submit { u32 waits, commands, signals, timeline; };
+struct Submit { u32 waits, commands, signals, timeline; }; // legacy value arrays: bit 0 wait, bit 1 signal
 struct Semaphore { u64 handle, value, stage; };
 struct Cmd { u64 handle; u32 mask, reserved; };
 struct Dependency { u64 device, cmd; u32 operation, count; };

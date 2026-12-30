@@ -52,6 +52,12 @@ struct PhysicalDeviceState {
     bool allowed_shader_draw_params = false;
     VkPhysicalDeviceMemoryProperties memory{};
     std::vector<VkQueueFamilyProperties> queues;
+    u32 timestamp_bits(u32 family) const {
+        const auto& q = queues[family];
+        if (!(q.queueFlags & VK_QUEUE_GRAPHICS_BIT) || !(props.limits.timestampPeriod > 0) ||
+            q.timestampValidBits < 36 || q.timestampValidBits > 64) return 0;
+        return q.timestampValidBits;
+    }
     std::vector<VkExtensionProperties> host_device_exts;
     std::vector<SurfaceFormatPayload> surface_formats;
 };
@@ -596,6 +602,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
 
             // Audit exposed limits so they honestly match what the bridge implements end-to-end.
             st->exposed_limits = st->props.limits;
+            // Preserve the host period; timestamp support is per exposed graphics queue.
+            for (u32 i = 0; i < st->queues.size(); ++i) {
+                if ((st->queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && !st->timestamp_bits(i))
+                    st->exposed_limits.timestampComputeAndGraphics = VK_FALSE;
+            }
             st->exposed_limits.sparseAddressSpaceSize = 0;
             st->exposed_limits.maxPushConstantsSize = 0;
             st->exposed_limits.maxBoundDescriptorSets =
@@ -806,8 +817,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 // Expose only queue capabilities supported end-to-end by pntvk (no compute/sparse/protected).
                 p.queue_flags = st->queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT);
                 p.queue_count = std::min<u32>(st->queues[i].queueCount, 1u);
-                p.timestamp_valid_bits = (p.queue_flags & VK_QUEUE_GRAPHICS_BIT) && st->props.limits.timestampPeriod > 0
-                    ? st->queues[i].timestampValidBits : 0u;
+                p.timestamp_valid_bits = st->timestamp_bits(i);
                 p.min_image_transfer_granularity[0] = st->queues[i].minImageTransferGranularity.width;
                 p.min_image_transfer_granularity[1] = st->queues[i].minImageTransferGranularity.height;
                 p.min_image_transfer_granularity[2] = st->queues[i].minImageTransferGranularity.depth;
@@ -1044,7 +1054,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->device = dev;
             st->queue_family = qfam;
             st->enabled = enabled;
-            st->timestamp_bits = pd->props.limits.timestampPeriod > 0 ? pd->queues[qfam].timestampValidBits : 0;
+            st->timestamp_bits = pd->timestamp_bits(qfam);
             st->precise = enabled_features.occlusionQueryPrecise;
             st->statistics = enabled_features.pipelineStatisticsQuery;
             auto load = [&](auto& fn, const char* core, const char* ext, u32 promoted) {

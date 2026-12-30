@@ -51,3 +51,44 @@ transport pattern used by `driver/gpu/` and `driver/umd/`.
 - Games that require a kernel anti-cheat driver cannot run on PocketNT.
 - This PR is a **draft foundation** until Phase 1 connects the Windows ICD and daemon end to end
   with a guest test.
+
+## Phase 1C.3 — protocol v6
+
+Use a matching kernel, pntvk daemon and ICD. The ICD rejects a v5 connection.
+The loader ICD interface version is independent of the transport version. The
+public API ceiling stays at Vulkan 1.0. The design outline above predates the
+current bridge.
+
+- Device discovery intersects host feature bits with implemented operations.
+  Core and extension device functions are resolved according to the negotiated
+  host version. Timeline semaphores, synchronization2, host query reset and the
+  Vulkan memory model can be requested through the individual feature structs
+  or their promoted equivalents. Conflicting structs are rejected.
+- One control request carries a complete submission batch or dependency list.
+  The 64 KiB RPC limit applies to the whole request. Oversize batches fail
+  before submission. The bridge supports one graphics queue and no protected
+  submits or cross-device ownership transfers. A rejected recording operation
+  fails the command buffer at EndCommandBuffer.
+- Semaphore and query waits poll from the guest. Queue idle on timeline-enabled
+  devices uses an empty submission with a fence. Presentation submits the
+  readback once and polls for completion before win32k displays it. This leaves
+  the control connection available to signal from another thread.
+- Query results are returned in bounded chunks with an internal availability
+  word. Only available results, requested partial data and caller-requested
+  availability are written. Timestamp widths come from the chosen graphics
+  family. Pipeline statistics and precise occlusion require the enabled features.
+
+### Tests
+
+On Linux with a Vulkan loader, a Vulkan ICD and C++20, run
+`scripts/test_vk_bridge.sh`. Set ANDROID_NDK_HOME for the NDK Vulkan headers
+when system headers are unavailable. The test runs the real daemon dispatcher
+and guest ICD over a serialized socket pair with a test substitute for the
+Windows escape. Hardware, Android transport and WSI still require a phone.
+
+On a physical device with a prepared ARM64 guest test root and matching v6
+binaries, run `scripts/test_device.sh vk_modern vk_caps vk_sync vk_present`.
+Repeat with X64=1 and X86=1 separately when the corresponding guest environments
+are present. The modern test requires timeline, synchronization2, host reset
+and a timestamp-capable graphics family. A missing prerequisite is reported
+as a failed check. Save the actual output with the tested commit and ABI.

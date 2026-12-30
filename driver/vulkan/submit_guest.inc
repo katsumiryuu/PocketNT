@@ -90,9 +90,14 @@ VkResult queue_batch(void* q, u32 count, const VkSubmitInfoAbi* old, const Submi
                 (a->signalSemaphoreCount && !a->pSignalSemaphores) || (a->commandBufferCount && !a->pCommandBuffers))
                 return VK_ERROR_INITIALIZATION_FAILED;
             t = static_cast<const TimelineSubmitAbi*>(a->pNext);
-            h = {a->waitSemaphoreCount, a->commandBufferCount, a->signalSemaphoreCount, t != nullptr};
-            if (t && (t->type != 1000207003 || t->next || t->waits != h.waits || t->signals != h.signals ||
-                      (h.waits && !t->wait) || (h.signals && !t->signal))) return VK_ERROR_INITIALIZATION_FAILED;
+            h = {a->waitSemaphoreCount, a->commandBufferCount, a->signalSemaphoreCount, 0};
+            if (t) {
+                if (t->type != 1000207003 || t->next ||
+                    (t->waits && (t->waits != h.waits || !t->wait)) ||
+                    (t->signals && (t->signals != h.signals || !t->signal))) return VK_ERROR_INITIALIZATION_FAILED;
+                // A binary-only side may legitimately omit its value array.
+                h.timeline = (t->waits ? 1u : 0u) | (t->signals ? 2u : 0u);
+            }
         } else {
             if (b->type != 1000314004 || b->next || b->flags || (b->waits && !b->wait) ||
                 (b->signals && !b->signal) || (b->commands && !b->cmd)) return VK_ERROR_INITIALIZATION_FAILED;
@@ -105,7 +110,7 @@ VkResult queue_batch(void* q, u32 count, const VkSubmitInfoAbi* old, const Submi
                 wire::Semaphore sem{};
                 if (a) {
                     sem.handle = (wait ? a->pWaitSemaphores : a->pSignalSemaphores)[j];
-                    sem.value = t ? (wait ? t->wait : t->signal)[j] : 0;
+                    sem.value = (h.timeline & (wait ? 1u : 2u)) ? (wait ? t->wait : t->signal)[j] : 0;
                     sem.stage = wait ? a->pWaitDstStageMask[j] : 0;
                 } else {
                     const auto& s = (wait ? b->wait : b->signal)[j];
