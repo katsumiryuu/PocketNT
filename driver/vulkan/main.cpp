@@ -290,6 +290,7 @@ struct FenceState {
 };
 
 struct SemaphoreState {
+    bool timeline = false;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkSemaphore semaphore = VK_NULL_HANDLE;
@@ -568,7 +569,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (model.vulkanMemoryModelDeviceScope) ef.host_vk12 |= kMemoryScope;
                 if (model.vulkanMemoryModelAvailabilityVisibilityChains) ef.host_vk12 |= kMemoryChains;
                 if (sync.synchronization2) ef.host_vk13 |= kSync2;
-                ef.bridge_vk12 = ef.host_vk12 & (kMemoryModel | kMemoryScope | kMemoryChains);
+                ef.bridge_vk12 = ef.host_vk12 & (kTimeline | kMemoryModel | kMemoryScope | kMemoryChains);
                 ef.bridge_vk13 = 0;
                 if (!(ef.bridge_vk12 & kMemoryModel)) ef.bridge_vk12 &= ~(kMemoryScope | kMemoryChains);
                 if (ef.bridge_vk12 & kTimeline) {
@@ -691,9 +692,15 @@ struct VulkanDaemon final : ControlHandler, Backend {
         return h;
     }
 
+#include "submit_host.inc"
+
     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
         out.clear();
         switch (op) {
+        case Op::TimelineCounter:
+        case Op::TimelineSignal:
+        case Op::TimelineWait: return timeline_rpc(op, {in, in_size}, out);
+        case Op::SubmitBatch: return submit_batch({in, in_size}, out);
         case Op::Ping:
             return 0;
         case Op::GetInstanceVersion: {
@@ -1433,17 +1440,25 @@ struct VulkanDaemon final : ControlHandler, Backend {
             return vkResetFences(st->device, 1, &st->fence) == VK_SUCCESS ? 0 : -1;
         }
         case Op::CreateSemaphore: {
-            const u64 dh = read_handle(in, in_size);
+            wire::SemCreate req{};
+            if (in_size != sizeof(req)) return -1;
+            std::memcpy(&req, in, sizeof(req));
+            const u64 dh = req.device;
             auto dev = devices.get(dh);
             if (!dev) return -1;
             VkSemaphoreCreateInfo sci{};
             sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            if (req.timeline > 1 || (req.timeline && !dev->fn.counter)) return -1;
+            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                           VK_SEMAPHORE_TYPE_TIMELINE, req.initial};
+            if (req.timeline) sci.pNext = &type;
             VkSemaphore sem = VK_NULL_HANDLE;
             if (vkCreateSemaphore(dev->device, &sci, nullptr, &sem) != VK_SUCCESS || sem == VK_NULL_HANDLE) return -1;
             auto st = std::make_shared<SemaphoreState>();
             st->owner_device = dh;
             st->device = dev->device;
             st->semaphore = sem;
+            st->timeline = req.timeline;
             const u64 h = semaphores.insert(std::move(st));
             if (!h) {
                 vkDestroySemaphore(dev->device, sem, nullptr);
@@ -1904,12 +1919,12 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkPipelineStageFlags wait_stage = req.wait_stage;
             if (req.wait_semaphore) {
                 auto ws = semaphores.get(req.wait_semaphore);
-                if (!ws || ws->owner_device != req.device) return -1;
+                if (!ws || ws->timeline || ws->owner_device != req.device) return -1;
                 wait_sem = ws->semaphore;
             }
             if (req.signal_semaphore) {
                 auto ss = semaphores.get(req.signal_semaphore);
-                if (!ss || ss->owner_device != req.device) return -1;
+                if (!ss || ss->timeline || ss->owner_device != req.device) return -1;
                 sig_sem = ss->semaphore;
             }
             VkSubmitInfo si{};
@@ -2256,7 +2271,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 VkFence fen = VK_NULL_HANDLE;
                 if (req.semaphore) {
                     auto ss = semaphores.get(req.semaphore);
-                    if (!ss || ss->owner_device != req.device) return -1;
+                    if (!ss || ss->timeline || ss->owner_device != req.device) return -1;
                     sem = ss->semaphore;
                 }
                 if (req.fence) {
@@ -2287,7 +2302,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkSemaphore wait_sem = VK_NULL_HANDLE;
             if (req.wait_semaphore) {
                 auto ss = semaphores.get(req.wait_semaphore);
-                if (!ss || ss->owner_device != req.device) return -1;
+                if (!ss || ss->timeline || ss->owner_device != req.device) return -1;
                 wait_sem = ss->semaphore;
             }
             auto img = images.get(sw->image_handles[req.image_index]);

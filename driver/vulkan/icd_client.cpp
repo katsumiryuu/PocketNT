@@ -1,4 +1,5 @@
 #include "icd_client.hpp"
+#include "modern_wire.hpp"
 
 #include <cstring>
 #include <utility>
@@ -336,7 +337,8 @@ bool IcdClient::create_semaphore(u64 device, u64& out_handle) {
     out_handle = 0;
     if (!device) return false;
     u32 written = 0;
-    return query(Op::CreateSemaphore, &device, sizeof(device), &out_handle, sizeof(out_handle), &written) &&
+    wire::SemCreate req{device, 0, 0, 0};
+    return query(Op::CreateSemaphore, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
            written == sizeof(out_handle) && out_handle != 0;
 }
 

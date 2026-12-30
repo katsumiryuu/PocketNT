@@ -899,17 +899,6 @@ VkResult VKAPI_CALL pnt_vkResetFences(VkInstance device, uint32_t fenceCount, co
     return VK_SUCCESS;
 }
 
-VkResult VKAPI_CALL pnt_vkCreateSemaphore(VkInstance device, const void*, const void*, uint64_t* pSemaphore) {
-    if (!device || !pSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    pntvk::u64 handle = 0;
-    if (!c->create_semaphore(dev->remote_handle, handle)) return VK_ERROR_INITIALIZATION_FAILED;
-    *pSemaphore = handle;
-    return VK_SUCCESS;
-}
-
 void VKAPI_CALL pnt_vkDestroySemaphore(VkInstance device, uint64_t semaphore, const void*) {
     if (!device || !semaphore) return;
     if (pntvk::IcdClient* c = get_client()) {
@@ -945,12 +934,26 @@ VkResult VKAPI_CALL pnt_vkResetCommandPool(VkInstance device, uint64_t pool, VkF
     return c->reset_command_pool(dev->remote_handle, pool, flags) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
+// A fence on an empty submit covers all prior work on the only queue. Poll it
+// outside the kernel lock so another guest thread can signal a pending timeline.
 VkResult VKAPI_CALL pnt_vkDeviceWaitIdle(VkInstance device) {
     if (!device) return VK_ERROR_INITIALIZATION_FAILED;
-    pntvk::IcdClient* c = get_client();
+    auto* dev = static_cast<DispatchableObject*>(device);
+    auto* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    return c->device_wait_idle(dev->remote_handle) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    if (!(dev->enabled & pntvk::kTimeline))
+        return c->device_wait_idle(dev->remote_handle) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    u64 fence = 0;
+    if (!c->create_fence(dev->remote_handle, 0, fence)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    wire::Batch batch{dev->remote_handle, fence, 0, 0};
+    wire::Result result{};
+    u32 written = 0;
+    VkResult rc = VK_ERROR_DEVICE_LOST;
+    if (c->query(pntvk::Op::SubmitBatch, &batch, sizeof(batch), &result, sizeof(result), &written) && written == sizeof(result))
+        rc = result.result;
+    if (!rc) rc = pnt_vkWaitForFences(device, 1, &fence, 1, UINT64_MAX);
+    c->destroy_fence(dev->remote_handle, fence);
+    return rc;
 }
 
 // A device has one queue here, which goes by the device's handle.
@@ -971,12 +974,8 @@ void VKAPI_CALL pnt_vkGetDeviceQueue(VkInstance device, uint32_t queueFamilyInde
     *pQueue = dev->queue;
 }
 
-VkResult VKAPI_CALL pnt_vkQueueWaitIdle(VkInstance device) {
-    if (!device) return VK_ERROR_INITIALIZATION_FAILED;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    return c->queue_wait_idle(dev->remote_handle) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+VkResult VKAPI_CALL pnt_vkQueueWaitIdle(VkInstance queue) {
+    return pnt_vkDeviceWaitIdle(queue);
 }
 
 struct VkAttachmentDescriptionAbi {
@@ -1528,26 +1527,7 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
     }
 }
 
-VkResult VKAPI_CALL pnt_vkQueueSubmit(VkInstance queue, uint32_t submitCount, const VkSubmitInfoAbi* pSubmits, uint64_t fence) {
-    if (!queue || !submitCount || !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
-    if (submitCount != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
-    const VkSubmitInfoAbi& s = pSubmits[0];
-    if (s.commandBufferCount != 1 || !s.pCommandBuffers || s.waitSemaphoreCount > 1 || s.signalSemaphoreCount > 1 ||
-        (s.waitSemaphoreCount && (!s.pWaitSemaphores || !s.pWaitDstStageMask)))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* qobj = reinterpret_cast<DispatchableObject*>(queue);
-    auto* cobj = reinterpret_cast<DispatchableObject*>(s.pCommandBuffers[0]);
-    pntvk::SubmitCmdReq req{};
-    req.device = qobj->remote_handle;
-    req.cmd = cobj->remote_handle;
-    req.fence = fence;
-    req.wait_semaphore = (s.waitSemaphoreCount && s.pWaitSemaphores) ? s.pWaitSemaphores[0] : 0;
-    req.wait_stage = s.waitSemaphoreCount ? s.pWaitDstStageMask[0] : 0;
-    req.signal_semaphore = (s.signalSemaphoreCount && s.pSignalSemaphores) ? s.pSignalSemaphores[0] : 0;
-    return c->queue_submit(req) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
-}
+#include "submit_guest.inc"
 
 struct VkWin32SurfaceCreateInfoKHRAbi {
     uint32_t sType;
@@ -2573,6 +2553,12 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkWaitForFences);
     if (std::strcmp(name, "vkResetFences") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetFences);
+    if (!std::strcmp(name, "vkGetSemaphoreCounterValue") || !std::strcmp(name, "vkGetSemaphoreCounterValueKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetSemaphoreCounterValue);
+    if (!std::strcmp(name, "vkSignalSemaphore") || !std::strcmp(name, "vkSignalSemaphoreKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkSignalSemaphore);
+    if (!std::strcmp(name, "vkWaitSemaphores") || !std::strcmp(name, "vkWaitSemaphoresKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkWaitSemaphores);
     if (std::strcmp(name, "vkCreateSemaphore") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSemaphore);
     if (std::strcmp(name, "vkDestroySemaphore") == 0)
