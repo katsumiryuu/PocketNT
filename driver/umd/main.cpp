@@ -37,6 +37,10 @@ struct Surface {  // of a resource that is shown: a copy the kernel can read
     Slice memory;
     UINT allocation = 0;
     u32 pitch = 0;
+    // Lazy second slot so single-buffer swapchains can copy frame N while frame N-1 is presented.
+    Slice memory2;
+    Slice last_written;
+    UINT allocation2 = 0;
 };
 struct Resource {
     u32 id;
@@ -132,6 +136,13 @@ struct Device {
     Resource* streams[4];
     Resource* vertices;      // in slot 0, for DrawAuto
     UINT vertex_stride, vertex_offset;
+    struct PendingPresent {
+        Resource* res;
+        UINT allocation;
+        void* dxgi;
+        u32 serial;
+    } pending_present;
+    ULONGLONG last_present_ms;
 
     void error(HRESULT e) { reinterpret_cast<void (WINAPI*)(Handle, HRESULT)>(callbacks[0])(core, e); }
 };
@@ -399,10 +410,15 @@ void WINAPI open_resource(Handle h, const OpenResourceArgs* a, Handle to, Handle
 }
 void WINAPI destroy_resource(Handle h, Handle o) {
     auto& r = *static_cast<Resource*>(o.p);
-    UINT allocation = 0;
+    UINT allocs[2] = {};
+    UINT alloc_count = 0;
     bool shared = false;
     {
         Use u(h);
+        if (u.d.pending_present.serial && u.d.pending_present.res == &r) {
+            u.c.wait(u.d.pending_present.serial);
+            u.d.pending_present = {};
+        }
         for (auto& s : u.d.streams)
             if (s == &r) s = nullptr;
         if (u.d.vertices == &r) u.d.vertices = nullptr;
@@ -418,14 +434,16 @@ void WINAPI destroy_resource(Handle h, Handle o) {
         u.c.give(r.memory);
         if (r.surface) {
             u.c.give(r.surface->memory);
-            allocation = r.surface->allocation;
+            if (r.surface->memory2) u.c.give(r.surface->memory2);
+            if (r.surface->allocation) allocs[alloc_count++] = r.surface->allocation;
+            if (r.surface->allocation2) allocs[alloc_count++] = r.surface->allocation2;
             delete r.surface;
         }
-        if (r.opened) allocation = r.opened;
+        if (r.opened) allocs[alloc_count++] = r.opened;
         r.id = 0;
     }
-    if (allocation) {
-        struct { HANDLE resource; UINT count; const UINT* list; } a{nullptr, 1u, &allocation};
+    if (alloc_count) {
+        struct { HANDLE resource; UINT count; const UINT* list; } a{nullptr, alloc_count, allocs};
         reinterpret_cast<HRESULT (WINAPI*)(HANDLE, const void*)>(dev(h).kernel[1])(dev(h).runtime.p, &a);
     }
     if (shared) {
@@ -1122,6 +1140,10 @@ void WINAPI destroy_device(Handle h) {
     Device& d = dev(h);
     {
         Use u(d);
+        if (d.pending_present.serial) {
+            u.c.wait(d.pending_present.serial);
+            d.pending_present = {};
+        }
         auto& k = u.add<ContextCmd>(Op::Context);
         k.id = d.context, k.end = 1;
         u.c.push();
@@ -1176,31 +1198,106 @@ struct PresentCallbackArgs {  // DXGIDDICB_PRESENT
     UINT interval;
 };
 
-// Has a picture copied to where the kernel can read it.
+bool ensure_second_slot(Device& d, Resource& r, Surface& s) {
+    if (s.allocation2) return true;
+    auto part = r.part(0);
+    Slice mem;
+    {
+        Use u(d);
+        mem = u.c.take(part.slice, Readback);
+    }
+    if (!mem) return false;
+    SharedTexture what{{0, r.width, r.height, 1, r.format, s.pitch, part.slice, 1},
+                       GetCurrentProcessId(), r.id, 0, r.dimension, r.depth, r.mips, r.layers, r.samples, r.bind};
+    AllocationInfo info{0, d.client->at(mem), &what, sizeof what, 0, 0};
+    AllocateArgs al{nullptr, 0, nullptr, 0, 1, &info};
+    HRESULT e = reinterpret_cast<HRESULT (WINAPI*)(HANDLE, AllocateArgs*)>(d.kernel[0])(d.runtime.p, &al);
+    if (e < 0 || !info.handle) {
+        Use(d).c.give(mem);
+        return false;
+    }
+    s.memory2 = mem;
+    s.allocation2 = info.handle;
+    return true;
+}
+
+// Has a picture copied to the given readback slice where the kernel can read it.
+u32 copy_out_to(Device& d, Resource& r, UINT sub, const Slice& dst, bool flush_now) {
+    Use u(d);
+    auto& k = u.add<PresentCmd>(Op::Present);
+    k.image = r.id, k.layer = sub / r.mips, k.to = dst.place(), k.pitch = r.surface->pitch, k.width = r.width, k.height = r.height;
+    u.c.push();
+    r.surface->last_written = dst;
+    return flush_now ? u.c.flush() : u.c.serial();
+}
+
 HRESULT copy_out(Device& d, Resource& r, UINT sub) {
     if (!r.surface)
         if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
-    Use u(d);
-    auto& k = u.add<PresentCmd>(Op::Present);
-    k.image = r.id, k.layer = sub / r.mips, k.to = r.surface->memory.place(), k.pitch = r.surface->pitch, k.width = r.width, k.height = r.height;
-    u.c.push();
+    copy_out_to(d, r, sub, r.surface->memory, false);
     return S_OK;
 }
-HRESULT WINAPI present(PresentArgs* a) {
+
+HRESULT present_callback(Device& d, UINT from_alloc, UINT to_alloc, void* dxgi_ctx) {
+    PresentCallbackArgs p;
+    memset(&p, 0, sizeof p);
+    p.from = from_alloc;
+    p.to = to_alloc;
+    p.dxgi = dxgi_ctx;
+    p.context = d.present;
+    return reinterpret_cast<HRESULT (WINAPI*)(HANDLE, PresentCallbackArgs*)>(d.dxgi[0])(d.runtime.p, &p);
+}
+
+HRESULT flush_pending_present(Device& d) {
+    if (!d.pending_present.serial) return S_OK;
+    const Device::PendingPresent prev = d.pending_present;
+    d.pending_present = {};
+    if (Use u(d); !u.c.wait(prev.serial)) return HRESULT(0x887A0005);
+    return present_callback(d, prev.allocation, 0, prev.dxgi);
+}
+
+HRESULT present_sync(PresentArgs* a) {
     Device& d = dev(a->device);
     auto& r = *static_cast<Resource*>(a->from.p);
     if (HRESULT e = copy_out(d, r, a->from_sub); e < 0) return e;
     if (Use u(d); !u.c.wait(u.c.serial())) return HRESULT(0x887A0005);
-    PresentCallbackArgs p;
-    memset(&p, 0, sizeof p);
-    p.from = r.surface->allocation;
+    UINT to_alloc = 0;
     if (a->to.p) {
         auto* t = static_cast<Resource*>(a->to.p);
-        p.to = t->surface ? t->surface->allocation : 0;
+        to_alloc = t->surface ? t->surface->allocation : 0;
     }
-    p.dxgi = a->context;
-    p.context = d.present;
-    return reinterpret_cast<HRESULT (WINAPI*)(HANDLE, PresentCallbackArgs*)>(d.dxgi[0])(d.runtime.p, &p);
+    return present_callback(d, r.surface->allocation, to_alloc, a->context);
+}
+
+HRESULT WINAPI present(PresentArgs* a) {
+    Device& d = dev(a->device);
+    auto& r = *static_cast<Resource*>(a->from.p);
+    const ULONGLONG now = GetTickCount64();
+    const bool active = d.last_present_ms != 0 && (now - d.last_present_ms) <= 200;
+    d.last_present_ms = now;
+    if (a->to.p || !active) {
+        if (HRESULT e = flush_pending_present(d); e < 0) return e;
+        return present_sync(a);
+    }
+    if (!r.surface)
+        if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
+    Slice dst = r.surface->memory;
+    UINT alloc = r.surface->allocation;
+    if (d.pending_present.serial && d.pending_present.allocation == r.surface->allocation) {
+        if (!ensure_second_slot(d, r, *r.surface)) {
+            if (HRESULT e = flush_pending_present(d); e < 0) return e;
+            return present_sync(a);
+        }
+        dst = r.surface->memory2;
+        alloc = r.surface->allocation2;
+    }
+    // Queue frame N copy before waiting/presenting frame N-1 so GPU and CPU overlap cleanly in order.
+    const u32 cur_serial = copy_out_to(d, r, a->from_sub, dst, true);
+    const Device::PendingPresent prev = d.pending_present;
+    d.pending_present = {&r, alloc, a->context, cur_serial};
+    if (!prev.serial) return S_OK;
+    if (Use u(d); !u.c.wait(prev.serial)) return HRESULT(0x887A0005);
+    return present_callback(d, prev.allocation, 0, prev.dxgi);
 }
 struct Surface1 { Handle resource; UINT sub; };
 struct Present1Args {  // DXGI_DDI_ARG_PRESENT1
@@ -1213,19 +1310,21 @@ struct Present1Args {  // DXGI_DDI_ARG_PRESENT1
     UINT flags, interval;
 };
 HRESULT WINAPI present1(Present1Args* a) {
+    Device& d = dev(a->device);
+    if (HRESULT e = flush_pending_present(d); e < 0) return e;
     // DirectComposition shows all textures that it has drawn on at once. The kernel hears of the last, and reads the others too.
     const Surface1& last = a->from[a->count - 1];
     for (const Surface1* s = a->from; s != &last; ++s)
-        if (HRESULT e = copy_out(dev(a->device), *static_cast<Resource*>(s->resource.p), s->sub); e < 0) return e;
+        if (HRESULT e = copy_out(d, *static_cast<Resource*>(s->resource.p), s->sub); e < 0) return e;
     PresentArgs p{a->device, last.resource, last.sub, a->to, a->to_sub, a->context, a->flags, a->interval};
-    return present(&p);
+    return present_sync(&p);
 }
 struct RotateArgs { Handle device; const Handle* resources; UINT count; };
 HRESULT WINAPI rotate(RotateArgs* a) {
     // A present copies, so the first buffer stays what is drawn to. The last one is now the frame that was shown: if the next one is
     // new in parts only, Direct3D takes from there what else has changed since the buffer was drawn to.
     auto &first = *static_cast<Resource*>(a->resources[0].p), &last = *static_cast<Resource*>(a->resources[a->count - 1].p);
-    if (&first != &last && first.surface) last.shown = first.surface->memory;
+    if (&first != &last && first.surface) last.shown = first.surface->last_written ? first.surface->last_written : first.surface->memory;
     return S_OK;
 }
 struct GammaCaps { BOOL scale; float max, min; UINT points; float at[1025]; };
