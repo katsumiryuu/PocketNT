@@ -13,7 +13,7 @@
 namespace pn::win32k {
 
 namespace mn {
-constexpr u64 h = 0x00, pSelf = 0x08, dwMenuData = 0x10, hbrBack = 0x18, rgItems = 0x20, fFlags = 0x28,
+[[maybe_unused]] constexpr u64 h = 0x00, pSelf = 0x08, dwMenuData = 0x10, hbrBack = 0x18, rgItems = 0x20, fFlags = 0x28,
               cItems = 0x2c, dwContextHelpId = 0x30, cyMax = 0x34, Size = 0x100;
 }
 namespace it {

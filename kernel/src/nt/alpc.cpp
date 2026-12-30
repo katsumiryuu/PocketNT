@@ -69,14 +69,14 @@ using ke::Port;
 using Clock = std::chrono::steady_clock;
 
 namespace st2 {
-constexpr NTSTATUS PORT_CONNECTION_REFUSED = 0xC0000041, PORT_DISCONNECTED = 0xC0000037, PORT_CLOSED = 0xC0000700,
+[[maybe_unused]] constexpr NTSTATUS PORT_CONNECTION_REFUSED = 0xC0000041, PORT_DISCONNECTED = 0xC0000037, PORT_CLOSED = 0xC0000700,
                    LPC_REPLY_MISMATCH = 0xC000022F, MESSAGE_NOT_FOUND = 0xC0000109, CONNECTION_INVALID = 0xC000023A,
                    PORT_MESSAGE_TOO_LONG = 0xC000002F, REQUEST_CANCELED = 0xC0000703;
 }
 
 // PORT_MESSAGE
 namespace pm {
-constexpr u32 DataLength = 0, TotalLength = 2, Type = 4, DataInfoOffset = 6, ClientId = 8, MessageId = 0x18,
+[[maybe_unused]] constexpr u32 DataLength = 0, TotalLength = 2, Type = 4, DataInfoOffset = 6, ClientId = 8, MessageId = 0x18,
               CallbackId = 0x20, Size = 0x28;
 }
 

@@ -812,7 +812,7 @@ NTSYS(NtGdiDdDDIPresent) {
     auto ctx = p ? find(*gp<u32>(p), Object::Context) : nullptr;
     auto src = p ? find(*gp<u32>(p + 0x14), Object::Allocation) : nullptr;
     u32 flags = p ? *gp<u32>(p + 0x58) : 0;
-    PN_TRACE("    present to %llx, flags %x, interval %u, %u rects", p ? *gp<u64>(p + 8) : 0, flags, p ? *gp<u32>(p + 0x54) : 0, p ? *gp<u32>(p + 0x40) : 0);
+    PN_TRACE("    present to %llx, flags %x, interval %u, %u rects", static_cast<unsigned long long>(p ? *gp<u64>(p + 8) : 0), flags, p ? *gp<u32>(p + 0x54) : 0, p ? *gp<u32>(p + 0x40) : 0);
     if (!ctx || !src || !src->memory) return st::INVALID_PARAMETER;
     auto& a = src->what;
     // DXGI formats: B8G8R8A8, B8G8R8X8 and R8G8B8A8, each with their sRGB and typeless kin.

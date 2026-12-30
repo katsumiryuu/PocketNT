@@ -17,7 +17,7 @@ public:
         };
         static constexpr Field kCreate[] = {{0, 0, 4}, {8, 4, 4}, {0x10, 8, 4}, {0x18, 0xC, 4}, {0x20, 0x10, 0x14}, {0x38, 0x24, 4}, {0x40, 0x28, 4}, {0x48, 0x2C, 4}};
         static constexpr Field kPos[] = {{0, 0, 4}, {8, 4, 4}, {0x10, 8, 0x14}};
-        static constexpr Field kCalc[] = {{0, 0, 0x30}};
+        [[maybe_unused]] static constexpr Field kCalc[] = {{0, 0, 0x30}};
         static constexpr Field kDraw[] = {{0, 0, 0x14}, {0x18, 0x14, 4}, {0x20, 0x18, 4}, {0x28, 0x1C, 0x10}, {0x38, 0x2C, 4}};
         static constexpr Field kMeasure[] = {{0, 0, 0x14}, {0x18, 0x14, 4}};
         static constexpr Field kDelete[] = {{0, 0, 0xC}, {0x10, 0xC, 4}, {0x18, 0x10, 4}};

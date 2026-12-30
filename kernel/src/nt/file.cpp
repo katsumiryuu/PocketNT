@@ -178,7 +178,7 @@ NTSTATUS errno_status(int e) {
 
 constexpr u32 FILE_SUPERSEDE = 0, FILE_OPEN = 1, FILE_CREATE = 2, FILE_OPEN_IF = 3, FILE_OVERWRITE = 4,
               FILE_OVERWRITE_IF = 5;
-constexpr u32 FILE_SUPERSEDED = 0, FILE_OPENED = 1, FILE_CREATED = 2, FILE_OVERWRITTEN = 3,
+[[maybe_unused]] constexpr u32 FILE_SUPERSEDED = 0, FILE_OPENED = 1, FILE_CREATED = 2, FILE_OVERWRITTEN = 3,
               FILE_DOES_NOT_EXIST = 5;
 
 static bool wants_write(u32 access) {

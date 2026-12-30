@@ -171,7 +171,7 @@ bool debug_breakpoint(ucontext_t* uc) {
                 const u64* v = gp<u64>(at);
                 char text[17] = {};
                 for (int i = 0; i < 16; ++i) text[i] = gp<char>(at)[i] >= 32 && gp<char>(at)[i] < 127 ? gp<char>(at)[i] : '.';
-                logf("[trace]   %llx: %016llx %016llx %s", (unsigned long long)at, v[0], v[1], text);
+                logf("[trace]   %llx: %016llx %016llx %s", (unsigned long long)at, (unsigned long long)v[0], (unsigned long long)v[1], text);
             }
         dump_state(uc, 0);
         if (s.slot) {

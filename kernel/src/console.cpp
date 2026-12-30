@@ -28,7 +28,7 @@ namespace {
 constexpr u32 IOCTL_CONDRV_ISSUE_USER_IO = 0x500016;
 constexpr u32 IOCTL_CONDRV_GET_SERVER_PID = 0x500023;
 
-constexpr u32 ENABLE_PROCESSED_INPUT = 0x1, ENABLE_LINE_INPUT = 0x2, ENABLE_ECHO_INPUT = 0x4;
+[[maybe_unused]] constexpr u32 ENABLE_PROCESSED_INPUT = 0x1, ENABLE_LINE_INPUT = 0x2, ENABLE_ECHO_INPUT = 0x4;
 constexpr u32 ENABLE_PROCESSED_OUTPUT = 0x1, ENABLE_WRAP_AT_EOL_OUTPUT = 0x2, ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x4;
 
 constexpr u32 LEFT_CTRL_PRESSED = 0x8, SHIFT_PRESSED = 0x10, ENHANCED_KEY = 0x100;
@@ -57,7 +57,7 @@ struct InputRecord {  // KEY_EVENT_RECORD as an INPUT_RECORD
 };
 
 // FillConsoleOutput and Read/WriteConsoleOutputString element types.
-constexpr u32 kAscii = 1, kUnicode = 2, kAttribute = 3;  // 4, "false Unicode", is treated as Unicode
+[[maybe_unused]] constexpr u32 kAscii = 1, kUnicode = 2, kAttribute = 3;  // 4, "false Unicode", is treated as Unicode
 
 // ---- the console ---------------------------------------------------------------------------
 

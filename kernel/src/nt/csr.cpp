@@ -39,9 +39,9 @@ namespace msg {
 constexpr u64 DataLength = 0x00;   // u16
 constexpr u64 TotalLength = 0x02;  // u16
 constexpr u64 Type = 0x04;         // u16
-constexpr u64 ClientId = 0x08;     // CLIENT_ID
-constexpr u64 MessageId = 0x18;    // u32
-constexpr u64 CaptureBuffer = 0x28;
+[[maybe_unused]] constexpr u64 ClientId = 0x08;     // CLIENT_ID
+[[maybe_unused]] constexpr u64 MessageId = 0x18;    // u32
+[[maybe_unused]] constexpr u64 CaptureBuffer = 0x28;
 constexpr u64 ApiNumber = 0x30;    // u32: server dll index << 16 | api
 constexpr u64 ReturnValue = 0x34;  // NTSTATUS
 constexpr u64 Data = 0x40;         // API-specific body

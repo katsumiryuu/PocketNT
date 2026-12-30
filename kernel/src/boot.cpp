@@ -938,6 +938,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         child_wait_resume();
     }
     run_initial_thread(th.get(), ctx);
+    fatal("initial thread returned");
 }
 
 }  // namespace pn

@@ -910,7 +910,6 @@ void build_hardware(RegNode& machine) {
         // The processor's identification registers, as "CP" and the register's encoding. Linux answers for them, from 4.11 on.
         // Before that, those of a program (S3_3) can be read, and for the others stands what Linux says that the processor has.
         // Volatile, or the compiler reads them ahead of the question whether they can be read.
-        const unsigned long has = processor_features();
 #define PN_ID(name, reg)                                                       \
     {                                                                          \
         u64 v = 0;                                                             \

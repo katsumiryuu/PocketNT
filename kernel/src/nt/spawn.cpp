@@ -31,7 +31,7 @@ namespace pn {
 namespace {
 
 // RTL_USER_PROCESS_PARAMETERS offsets.
-constexpr u32 kFlags = 0x8, kConsoleHandle = 0x10, kStdIn = 0x20, kStdOut = 0x28, kStdErr = 0x30, kCurDir = 0x38,
+[[maybe_unused]] constexpr u32 kFlags = 0x8, kConsoleHandle = 0x10, kStdIn = 0x20, kStdOut = 0x28, kStdErr = 0x30, kCurDir = 0x38,
               kDllPath = 0x50, kImagePath = 0x60, kCmdLine = 0x70, kEnvironment = 0x80, kStartingX = 0x88,
               kShowWindow = 0xA8, kTitle = 0xB0, kDesktop = 0xC0, kShellInfo = 0xD0, kRuntimeData = 0xE0,
               kEnvironmentSize = 0x3F0;

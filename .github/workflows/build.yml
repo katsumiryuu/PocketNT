@@ -63,10 +63,10 @@ jobs:
       - name: Install Ninja, Zig and the Android tools
         run: |
           sudo apt-get update -q && sudo apt-get install -yq ninja-build
-          pip install --break-system-packages ziglang==0.17.0 || pip install --break-system-packages ziglang
+          pip install --break-system-packages ziglang==0.17.1 || pip install --break-system-packages ziglang
           printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
           sudo chmod +x /usr/local/bin/zig && zig version
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" >/dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-37.0" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - name: Make a key to sign with
         run: |

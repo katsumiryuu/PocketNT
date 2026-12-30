@@ -443,7 +443,7 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     place_session();
     Root* r = root();
     r->bump = align_up(g_session_base + sizeof(Root), kPage);
-    getentropy(&r->id, sizeof r->id);
+    if (getentropy(&r->id, sizeof r->id) != 0) fatal("getentropy: %s", strerror(errno));
     r->magic = kMagic;
     char at[24];
     snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
