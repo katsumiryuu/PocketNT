@@ -20,6 +20,7 @@
 #include "../common/protocol.hpp"
 #include "../common/vk_protocol.hpp"
 #include "icd_client.hpp"
+#include "vk_limits_abi.hpp"
 
 namespace {
 
@@ -108,47 +109,22 @@ struct VkPhysicalDeviceFeatures {
 };
 static_assert(sizeof(VkPhysicalDeviceFeatures) == 220);
 
-// Exact Khronos Vulkan 1.0 VkPhysicalDeviceLimits ABI layout (504 bytes).
-struct VkPhysicalDeviceLimits {
-    uint32_t maxImageDimension1D;                 // +0
-    uint32_t maxImageDimension2D;                 // +4
-    uint32_t maxImageDimension3D;                 // +8
-    uint32_t maxImageDimensionCube;               // +12
-    uint32_t maxImageArrayLayers;                 // +16
-    uint32_t maxTexelBufferElements;              // +20
-    uint32_t maxUniformBufferRange;               // +24
-    uint32_t maxStorageBufferRange;               // +28
-    uint32_t maxPushConstantsSize;                // +32
-    uint32_t maxMemoryAllocationCount;            // +36
-    uint32_t maxSamplerAllocationCount;           // +40
-    uint32_t pad_pre_granularity;                 // +44 (align 8)
-    VkDeviceSize bufferImageGranularity;          // +48
-    VkDeviceSize sparseAddressSpaceSize;          // +56
-    uint32_t maxBoundDescriptorSets;              // +64
-    uint32_t pad_mid[63];                         // +68 .. +319
-    VkDeviceSize minUniformBufferOffsetAlignment; // +320
-    VkDeviceSize minStorageBufferOffsetAlignment; // +328
-    uint32_t pad_tail[42];                        // +336 .. +503
-};
+// Exact Khronos Vulkan 1.0 ABI layout matching guest pointer/size_t width:
+// - _WIN64 (ARM64/x64): Limits=504, Properties=824
+// - x86-32 (pntvk32):   Limits=496, Properties=816
+using VkPhysicalDeviceLimits = pntvk::abi::VkPhysicalDeviceLimitsLayout<size_t>;
+using VkPhysicalDeviceProperties = pntvk::abi::VkPhysicalDevicePropertiesLayout<size_t>;
+#if defined(_WIN64)
 static_assert(sizeof(VkPhysicalDeviceLimits) == 504);
-static_assert(offsetof(VkPhysicalDeviceLimits, maxImageDimension2D) == 4);
-static_assert(offsetof(VkPhysicalDeviceLimits, maxPushConstantsSize) == 32);
-static_assert(offsetof(VkPhysicalDeviceLimits, maxBoundDescriptorSets) == 64);
-static_assert(offsetof(VkPhysicalDeviceLimits, minUniformBufferOffsetAlignment) == 320);
-static_assert(offsetof(VkPhysicalDeviceLimits, minStorageBufferOffsetAlignment) == 328);
-
-struct VkPhysicalDeviceProperties {
-    uint32_t apiVersion;
-    uint32_t driverVersion;
-    uint32_t vendorID;
-    uint32_t deviceID;
-    uint32_t deviceType;
-    char deviceName[256];
-    uint8_t pipelineCacheUUID[16];
-    VkPhysicalDeviceLimits limits;
-    uint8_t sparseProperties[20];
-};
 static_assert(sizeof(VkPhysicalDeviceProperties) == 824);
+static_assert(offsetof(VkPhysicalDeviceProperties, sparseProperties) == 800);
+#else
+static_assert(sizeof(VkPhysicalDeviceLimits) == 496);
+static_assert(sizeof(VkPhysicalDeviceProperties) == 816);
+static_assert(offsetof(VkPhysicalDeviceProperties, sparseProperties) == 792);
+#endif
+static_assert(alignof(VkPhysicalDeviceLimits) == 8);
+static_assert(alignof(VkPhysicalDeviceProperties) == 8);
 static_assert(offsetof(VkPhysicalDeviceProperties, deviceName) == 20);
 static_assert(offsetof(VkPhysicalDeviceProperties, limits) == 296);
 
@@ -334,8 +310,7 @@ void VKAPI_CALL pnt_vkGetPhysicalDeviceProperties(VkPhysicalDevice pd, VkPhysica
     pProps->deviceType = p.device_type;
     std::strncpy(pProps->deviceName, p.device_name, sizeof(pProps->deviceName) - 1);
     std::memcpy(pProps->pipelineCacheUUID, p.pipeline_cache_uuid, sizeof(pProps->pipelineCacheUUID));
-    static_assert(sizeof(pProps->limits) == sizeof(p.limits));
-    std::memcpy(&pProps->limits, p.limits, sizeof(pProps->limits));
+    pntvk::abi::convert_limits_from_wire64(p.limits, pProps->limits);
 }
 
 void VKAPI_CALL pnt_vkGetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* pFeatures) {
@@ -2163,6 +2138,26 @@ struct VkSurfaceFormat2KHRAbi {
     void* pNext;
     VkSurfaceFormatKHRAbi surfaceFormat;
 };
+
+#if defined(_WIN64)
+static_assert(offsetof(VkPhysicalDeviceProperties2Abi, properties) == 16 &&
+              sizeof(VkPhysicalDeviceProperties2Abi) == 840);
+static_assert(offsetof(VkPhysicalDeviceMemoryProperties2Abi, memoryProperties) == 16 &&
+              sizeof(VkPhysicalDeviceMemoryProperties2Abi) == 536);
+static_assert(offsetof(VkImageFormatProperties2Abi, imageFormatProperties) == 16 &&
+              sizeof(VkImageFormatProperties2Abi) == 48);
+static_assert(offsetof(VkPhysicalDeviceSurfaceInfo2KHRAbi, surface) == 16 &&
+              sizeof(VkPhysicalDeviceSurfaceInfo2KHRAbi) == 24);
+#else
+static_assert(offsetof(VkPhysicalDeviceProperties2Abi, properties) == 8 &&
+              sizeof(VkPhysicalDeviceProperties2Abi) == 824);
+static_assert(offsetof(VkPhysicalDeviceMemoryProperties2Abi, memoryProperties) == 8 &&
+              sizeof(VkPhysicalDeviceMemoryProperties2Abi) == 528);
+static_assert(offsetof(VkImageFormatProperties2Abi, imageFormatProperties) == 8 &&
+              sizeof(VkImageFormatProperties2Abi) == 40);
+static_assert(offsetof(VkPhysicalDeviceSurfaceInfo2KHRAbi, surface) == 8 &&
+              sizeof(VkPhysicalDeviceSurfaceInfo2KHRAbi) == 16);
+#endif
 
 void VKAPI_CALL pnt_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, uint32_t format,
                                                       VkFormatPropertiesAbi* pFormatProperties) {

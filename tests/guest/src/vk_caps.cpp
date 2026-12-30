@@ -5,9 +5,12 @@
 // and swapchain creation validation. Returns non-zero if any check fails.
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+
+#include "../../../driver/vulkan/vk_limits_abi.hpp"
 
 using Handle = void*;
 using H = uint64_t;
@@ -35,7 +38,12 @@ struct DevInfo {
     uint32_t sType; const void* pNext; uint32_t flags; uint32_t q_n; const QueueInfo* q;
     uint32_t layer_n; const char* const* layers; uint32_t ext_n; const char* const* exts; const Features* features;
 };
-struct Props { uint32_t api, drv, vendor, dev, type; char name[256]; uint8_t uuid[16]; uint8_t limits[504]; uint8_t sparse[20]; };
+// Exact Khronos Vulkan 1.0 layouts shared with icd_dll.cpp (verified against vulkan_core.h):
+// - _WIN64 (ARM64 / x64): Limits=504B, Props=824B (align 8), Props2=840B
+// - x86-32 (pntvk32):     Limits=496B, Props=816B (align 8), Props2=824B
+using Limits = pntvk::abi::VkPhysicalDeviceLimitsLayout<size_t>;
+using SparseProps = pntvk::abi::VkPhysicalDeviceSparsePropertiesLayout;
+using Props = pntvk::abi::VkPhysicalDevicePropertiesLayout<size_t>;
 struct Props2 { uint32_t sType; void* pNext; Props props; };
 struct FormatProps { uint32_t linear, optimal, buffer; };
 struct FormatProps2 { uint32_t sType; void* pNext; FormatProps props; };
@@ -57,6 +65,71 @@ struct SwapchainInfo {
     uint32_t type; const void* next; uint32_t flags; H surface; uint32_t min_images, format, color_space;
     Extent2D extent; uint32_t layers, usage, sharing, families; const uint32_t* family;
     uint32_t pre_transform, alpha, present_mode, clipped; H old_swapchain;
+};
+
+// Cross-ABI verification against official Khronos vulkan_core.h layout.
+static_assert(alignof(Limits) == 8);
+static_assert(alignof(Props) == 8);
+static_assert(offsetof(Props, deviceName) == 20);
+static_assert(offsetof(Props, pipelineCacheUUID) == 276);
+static_assert(offsetof(Props, limits) == 296);
+static_assert(sizeof(SparseProps) == 20);
+static_assert(sizeof(Features) == 220);
+static_assert(sizeof(FormatProps) == 12);
+static_assert(sizeof(ImageFormatProps) == 32 && alignof(ImageFormatProps) == 8);
+static_assert(sizeof(MemProps) == 520 && alignof(MemProps) == 8);
+static_assert(sizeof(QfProps) == 24);
+static_assert(sizeof(SurfaceCaps) == 52);
+static_assert(sizeof(SurfaceFormat) == 8);
+#if defined(_WIN64)
+static_assert(sizeof(Limits) == 504);
+static_assert(offsetof(Limits, minMemoryMapAlignment) == 304);
+static_assert(offsetof(Limits, minTexelBufferOffsetAlignment) == 312);
+static_assert(offsetof(Limits, minUniformBufferOffsetAlignment) == 320);
+static_assert(offsetof(Limits, minStorageBufferOffsetAlignment) == 328);
+static_assert(offsetof(Limits, optimalBufferCopyOffsetAlignment) == 480);
+static_assert(offsetof(Limits, nonCoherentAtomSize) == 496);
+static_assert(offsetof(Props, sparseProperties) == 800);
+static_assert(sizeof(Props) == 824);
+static_assert(offsetof(Props2, props) == 16);
+static_assert(sizeof(Props2) == 840);
+static_assert(sizeof(SurfaceInfo2) == 24);
+#else
+static_assert(sizeof(Limits) == 496);
+static_assert(offsetof(Limits, minMemoryMapAlignment) == 300);
+static_assert(offsetof(Limits, minTexelBufferOffsetAlignment) == 304);
+static_assert(offsetof(Limits, minUniformBufferOffsetAlignment) == 312);
+static_assert(offsetof(Limits, minStorageBufferOffsetAlignment) == 320);
+static_assert(offsetof(Limits, optimalBufferCopyOffsetAlignment) == 472);
+static_assert(offsetof(Limits, nonCoherentAtomSize) == 488);
+static_assert(offsetof(Props, sparseProperties) == 792);
+static_assert(sizeof(Props) == 816);
+static_assert(offsetof(Props2, props) == 8);
+static_assert(sizeof(Props2) == 824);
+static_assert(sizeof(SurfaceInfo2) == 16);
+#endif
+
+template <typename T>
+struct alignas(16) Guarded {
+    static constexpr size_t kGuardBytes = 64;
+    static constexpr uint8_t kCanary = 0xA5u;
+    uint8_t pre[kGuardBytes];
+    T val;
+    uint8_t post[kGuardBytes];
+
+    Guarded() : val{} {
+        std::memset(pre, kCanary, sizeof(pre));
+        std::memset(post, kCanary, sizeof(post));
+    }
+    int first_bad(const uint8_t* buf, size_t n) const {
+        for (size_t i = 0; i < n; ++i) {
+            if (buf[i] != kCanary) return static_cast<int>(i);
+        }
+        return -1;
+    }
+    int bad_pre() const { return first_bad(pre, sizeof(pre)); }
+    int bad_post() const { return first_bad(post, sizeof(post)); }
+    bool ok() const { return bad_pre() < 0 && bad_post() < 0; }
 };
 
 static Fn(WINAPI* g_proc)(Handle, const char*);
@@ -115,6 +188,30 @@ int main() {
     HMODULE icd = LoadLibraryW(L"pntvk.dll");
 #endif
     if (!icd) return std::puts("no pntvk.dll"), 1;
+    // Verify the loaded ICD DLL actually matches this test executable's architecture
+    // (x64 -> System32\pntvk64.dll, ARM64 -> System32\pntvk.dll, x86 -> SysWOW64\pntvk.dll).
+    {
+        auto* base = reinterpret_cast<const uint8_t*>(icd);
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        uint16_t machine = 0;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) machine = nt->FileHeader.Machine;
+        }
+#if defined(_M_ARM64) || defined(__aarch64__)
+        constexpr uint16_t kWantMachine = IMAGE_FILE_MACHINE_ARM64;
+#elif defined(_M_X64) || defined(__x86_64__)
+        constexpr uint16_t kWantMachine = IMAGE_FILE_MACHINE_AMD64;
+#else
+        constexpr uint16_t kWantMachine = IMAGE_FILE_MACHINE_I386;
+#endif
+        if (machine != kWantMachine) {
+            wchar_t path[MAX_PATH]{};
+            GetModuleFileNameW(icd, path, MAX_PATH);
+            std::printf("wrong pntvk arch: got=0x%04x want=0x%04x path='%ls'\n", machine, kWantMachine, path);
+            return 1;
+        }
+    }
     g_proc = reinterpret_cast<decltype(g_proc)>(reinterpret_cast<void*>(GetProcAddress(icd, "vk_icdGetInstanceProcAddr")));
     if (!g_proc) return std::puts("no vk_icdGetInstanceProcAddr"), 1;
 
@@ -158,17 +255,19 @@ int main() {
     AppInfo good_app{0, nullptr, "vk_caps", 1, "pntvk_test", 1, (1u << 22)};
     InstInfo ci_ok{1, nullptr, 0, &good_app, 0, nullptr, 4, good_iexts};
     Handle instance = nullptr;
-    if (call_rc("vkCreateInstance", &ci_ok, nullptr, &instance) != VK_SUCCESS || !instance) {
-        std::puts("gpu: none");
-        return 0;
+    const VkResult ci_rc = call_rc("vkCreateInstance", &ci_ok, nullptr, &instance);
+    if (ci_rc != VK_SUCCESS || !instance) {
+        std::printf("create instance fail: %d (instance=%p)\n", ci_rc, instance);
+        return 2;
     }
 
     Handle gpus[8] = {};
     uint32_t gpu_n = 8;
-    if (call_rc("vkEnumeratePhysicalDevices", instance, &gpu_n, gpus) != VK_SUCCESS || !gpu_n) {
+    const VkResult epd_rc = call_rc("vkEnumeratePhysicalDevices", instance, &gpu_n, gpus);
+    if (epd_rc != VK_SUCCESS || !gpu_n) {
+        std::printf("enum physical devices fail: %d (count=%u)\n", epd_rc, gpu_n);
         call_void("vkDestroyInstance", instance, nullptr);
-        std::puts("gpu: none");
-        return 0;
+        return 3;
     }
     Handle pd = gpus[0];
 
@@ -183,11 +282,50 @@ int main() {
     check("dev exts honest", de_ok);
 
     // 5. Properties, Properties2, Features, Features2, Memory2, Queues2
-    Props p1{}; Props2 p2{1000059001u, nullptr, {}};
-    call_void("vkGetPhysicalDeviceProperties", pd, &p1);
-    call_void("vkGetPhysicalDeviceProperties2", pd, &p2);
-    check("props2 match+ver 1.0", (p1.api >> 22) == 1u && ((p1.api >> 12) & 0x3FFu) == 0u &&
-          p1.api == p2.props.api && p1.vendor == p2.props.vendor && std::strcmp(p1.name, p2.props.name) == 0);
+    Guarded<Props> g1;
+    Guarded<Props2> g2;
+    g2.val.sType = 1000059001u;
+    g2.val.pNext = nullptr;
+    call_void("vkGetPhysicalDeviceProperties", pd, &g1.val);
+    call_void("vkGetPhysicalDeviceProperties2", pd, &g2.val);
+    const Props& p1 = g1.val;
+    const Props2& p2 = g2.val;
+    const bool p1_canary_ok = g1.ok();
+    const bool p2_canary_ok = g2.ok();
+    const bool ver10_ok = (p1.apiVersion >> 22) == 1u && ((p1.apiVersion >> 12) & 0x3FFu) == 0u;
+    const bool api_eq = p1.apiVersion == p2.props.apiVersion;
+    const bool vendor_eq = p1.vendorID == p2.props.vendorID;
+    const bool name_eq = std::strcmp(p1.deviceName, p2.props.deviceName) == 0;
+    const bool limits_eq = std::memcmp(&p1.limits, &p2.props.limits, sizeof(p1.limits)) == 0;
+    const auto is_pow2 = [](uint64_t v) { return v > 0 && (v & (v - 1)) == 0; };
+    const bool aligns_ok = is_pow2(p1.limits.minMemoryMapAlignment) &&
+                           is_pow2(p1.limits.minTexelBufferOffsetAlignment) &&
+                           is_pow2(p1.limits.minUniformBufferOffsetAlignment) &&
+                           is_pow2(p1.limits.minStorageBufferOffsetAlignment) &&
+                           is_pow2(p1.limits.optimalBufferCopyOffsetAlignment) &&
+                           is_pow2(p1.limits.nonCoherentAtomSize);
+    const bool props_ok = p1_canary_ok && p2_canary_ok && ver10_ok && api_eq && vendor_eq && name_eq && limits_eq && aligns_ok;
+    check("props2 match+ver 1.0", props_ok);
+    if (!props_ok) {
+        std::printf("  props diag: sizeof(Props)=%zu sizeof(Props2)=%zu offset(props)=%zu sizeof(Limits)=%zu\n",
+                    sizeof(Props), sizeof(Props2), offsetof(Props2, props), sizeof(Limits));
+        std::printf("  p1: api=0x%08x (%u.%u.%u) vendor=0x%04x dev=0x%08x name='%.*s' canary_pre=%d canary_post=%d\n",
+                    p1.apiVersion, (p1.apiVersion >> 22), (p1.apiVersion >> 12) & 0x3FFu, p1.apiVersion & 0xFFFu,
+                    p1.vendorID, p1.deviceID, 255, p1.deviceName, g1.bad_pre(), g1.bad_post());
+        std::printf("  p2: api=0x%08x (%u.%u.%u) vendor=0x%04x dev=0x%08x name='%.*s' canary_pre=%d canary_post=%d\n",
+                    p2.props.apiVersion, (p2.props.apiVersion >> 22), (p2.props.apiVersion >> 12) & 0x3FFu, p2.props.apiVersion & 0xFFFu,
+                    p2.props.vendorID, p2.props.deviceID, 255, p2.props.deviceName, g2.bad_pre(), g2.bad_post());
+        std::printf("  aligns: map=%llu texel=%llu ubo=%llu sbo=%llu copy=%llu atom=%llu\n",
+                    static_cast<unsigned long long>(p1.limits.minMemoryMapAlignment),
+                    static_cast<unsigned long long>(p1.limits.minTexelBufferOffsetAlignment),
+                    static_cast<unsigned long long>(p1.limits.minUniformBufferOffsetAlignment),
+                    static_cast<unsigned long long>(p1.limits.minStorageBufferOffsetAlignment),
+                    static_cast<unsigned long long>(p1.limits.optimalBufferCopyOffsetAlignment),
+                    static_cast<unsigned long long>(p1.limits.nonCoherentAtomSize));
+        std::printf("  cmp: ver10=%d api_eq=%d vendor_eq=%d name_eq=%d limits_eq=%d aligns_ok=%d c1=%d c2=%d\n",
+                    ver10_ok ? 1 : 0, api_eq ? 1 : 0, vendor_eq ? 1 : 0, name_eq ? 1 : 0,
+                    limits_eq ? 1 : 0, aligns_ok ? 1 : 0, p1_canary_ok ? 1 : 0, p2_canary_ok ? 1 : 0);
+    }
 
     Features f1{}; Features2 f2{1000059000u, nullptr, {}};
     call_void("vkGetPhysicalDeviceFeatures", pd, &f1);

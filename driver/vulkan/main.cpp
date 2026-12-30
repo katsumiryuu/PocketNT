@@ -23,6 +23,7 @@
 
 #include "../common/vk_protocol.hpp"
 #include "daemon_loop.hpp"
+#include "vk_limits_abi.hpp"
 #include "handle_table.hpp"
 #include "ring.hpp"
 #include "server_dispatch.hpp"
@@ -553,6 +554,18 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::strncpy(p.device_name, st->props.deviceName, sizeof(p.device_name) - 1);
             std::memcpy(p.pipeline_cache_uuid, st->props.pipelineCacheUUID, sizeof(p.pipeline_cache_uuid));
             static_assert(sizeof(st->props.limits) == sizeof(p.limits));
+            static_assert(sizeof(st->props.limits) == sizeof(abi::VkPhysicalDeviceLimits64));
+            static_assert(alignof(decltype(st->props.limits)) == alignof(abi::VkPhysicalDeviceLimits64));
+            static_assert(offsetof(VkPhysicalDeviceLimits, minMemoryMapAlignment) ==
+                          offsetof(abi::VkPhysicalDeviceLimits64, minMemoryMapAlignment));
+            static_assert(offsetof(VkPhysicalDeviceLimits, minTexelBufferOffsetAlignment) ==
+                          offsetof(abi::VkPhysicalDeviceLimits64, minTexelBufferOffsetAlignment));
+            static_assert(offsetof(VkPhysicalDeviceLimits, minUniformBufferOffsetAlignment) ==
+                          offsetof(abi::VkPhysicalDeviceLimits64, minUniformBufferOffsetAlignment));
+            static_assert(offsetof(VkPhysicalDeviceLimits, storageImageSampleCounts) ==
+                          offsetof(abi::VkPhysicalDeviceLimits64, storageImageSampleCounts));
+            static_assert(offsetof(VkPhysicalDeviceLimits, nonCoherentAtomSize) ==
+                          offsetof(abi::VkPhysicalDeviceLimits64, nonCoherentAtomSize));
             std::memcpy(p.limits, &st->props.limits, sizeof(p.limits));
             out.resize(sizeof(p));
             std::memcpy(out.data(), &p, sizeof(p));
