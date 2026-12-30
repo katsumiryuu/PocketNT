@@ -216,13 +216,21 @@ void fit_window(Call& c, Window* w) {
         if (w->dead) return;
     }
     if (!w->visible() || (w->style() & WS_MINIMIZE) || of_shell(w)) return;
+    const bool full_mode = display().mode_pid && w->pid == display().mode_pid;
+    const Rect full = screen_for(w);
     if (w->style() & WS_MAXIMIZE) {
         MinMaxInfo mm = min_max_info(c, w);
         if (!w->dead) set_window_pos(c, w, 0, mm.max_pos[0], mm.max_pos[1], mm.max_size[0], mm.max_size[1], 0x14);
-    } else if (Rect to = w->rect(); main_window(w) && fit_screen(w, to)) {
+    } else if (Rect to = w->rect(); main_window(w) && !full_mode && fit_screen(w, to)) {
         set_window_pos(c, w, 0, to.left, to.top, to.width(), to.height(), 0x14);
     } else if (main_window(w)) {  // its caption within reach
         const Rect r = w->rect(), work = work_area();
+        const bool fills = r.width() >= full.width() && r.height() >= full.height();
+        if (full_mode || (fills && (r.left <= full.left || r.width() == full.width()))) {
+            if (fills && (r.left > full.left || r.top > full.top))
+                set_window_pos(c, w, 0, full.left, full.top, 0, 0, 0x15);
+            return;
+        }
         const i32 x = std::max(work.left, std::min(r.left, work.right - r.width()));
         const i32 y = std::max(work.top, std::min(r.top, work.bottom - r.height()));
         if (x != r.left || y != r.top) set_window_pos(c, w, 0, x, y, 0, 0, 0x15);

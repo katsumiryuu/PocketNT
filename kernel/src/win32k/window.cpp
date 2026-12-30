@@ -410,7 +410,8 @@ MinMaxInfo min_max_info(Call& c, Window* w) {
     i32 b = (w->style() & WS_THICKFRAME) ? frame_width(w) : 0;  // a maximized window's frame is off the screen
     // A window without a caption covers the taskbar when it is maximized.
     Rect full = screen_for(w);
-    const Rect& area = (w->style() & WS_CAPTION) == WS_CAPTION && !w->view_w ? work_area() : full;
+    const bool full_mode = display().mode_pid && w->pid == display().mode_pid;
+    const Rect& area = (w->style() & WS_CAPTION) == WS_CAPTION && !w->view_w && !full_mode ? work_area() : full;
     mm.max_size[0] = area.width() + 2 * b;
     mm.max_size[1] = area.height() + 2 * b;
     mm.max_pos[0] = area.left - b;
@@ -1117,6 +1118,10 @@ static Rect minimized_place(Window* w) {
 // place, unless it is out of sight on purpose. True if they are others.
 bool fit_screen(Window* w, Rect& r) {
     if (!w->top_level() || (w->style() & WS_CAPTION) != WS_CAPTION || (w->exstyle() & WS_EX_TOOLWINDOW) || w->view_w) return false;
+    if (display().mode_pid && w->pid == display().mode_pid) return false;
+    const Rect full = screen_for(w);
+    if ((r.left <= full.left && r.top <= full.top && r.right >= full.right && r.bottom >= full.bottom) ||
+        (r.width() == full.width() && r.height() == full.height())) return false;
     const Rect work = work_area();
     if (!(w->style() & WS_THICKFRAME)) {
         if (intersect(r, work).empty()) return false;

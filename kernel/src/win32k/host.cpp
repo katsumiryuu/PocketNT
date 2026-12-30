@@ -221,7 +221,13 @@ u32 mix(u32 s, u32 d, u32 a) {
 void copy_window(Window* w, const Rect& r0) {
     const Rect wr = w->rect();
     Rect r = intersect(r0, Rect{wr.left, wr.top, wr.left + w->surf_w, wr.top + w->surf_h});
+    if (r.empty()) return;
     u32* out = frame_pixels();
+    if (r.left == 0 && r.width() == g_to.w && wr.left == 0 && w->surf_w == g_to.w) {
+        std::memcpy(out + size_t(r.top) * g_to.w, w->surf + size_t(r.top - wr.top) * w->surf_w,
+                    size_t(r.height()) * size_t(g_to.w) * 4);
+        return;
+    }
     for (i32 y = r.top; y < r.bottom; ++y)
         std::memcpy(out + size_t(y) * g_to.w + r.left, w->surf + size_t(y - wr.top) * w->surf_w + (r.left - wr.left),
                     size_t(r.width()) * 4);
@@ -456,11 +462,25 @@ void compose(const Rect& dirty) {
     struct Later { Window* w; Rects r; Rect frame; };
     std::vector<Later> later;
     if (ready()) {
+        Window* mode_full = nullptr;
+        if (!g_to.view && display().mode_pid) {
+            for (Window* w = desktop()->first_child(); w; w = w->next()) {
+                if (!w->visible() || !w->surf || w->destroying || view_of(w) != 0) continue;
+                if (w->cls && str(w->cls->name) == u"Shell_TrayWnd") continue;
+                if (w->layered && !(w->layered & 8)) continue;
+                if (w->style() & WS_MINIMIZE) continue;
+                const Rect r = w->rect();
+                if (r.width() <= 1 || r.height() <= 1) continue;
+                if (w->pid == display().mode_pid && r.width() >= g_to.w && r.height() >= g_to.h) mode_full = w;
+                break;
+            }
+        }
         for (Window* w = desktop()->first_child(); w && !left.empty(); w = w->next()) {
             if (!w->visible() || !w->surf || w->destroying || view_of(w) != g_to.view) continue;
+            if (mode_full && w->cls && str(w->cls->name) == u"Shell_TrayWnd") continue;
             if (w->layered && !(w->layered & 8)) continue;  // not told how to look yet
             if (awaits_picture(w)) continue;
-            if (Rect b = visible_frame(w); !b.empty()) {
+            if (Rect b = w == mode_full ? Rect{} : visible_frame(w); !b.empty()) {
                 Rects area = intersect_with(left, shadow_bounds(b));
                 if (area.empty()) continue;
                 later.push_back({w, std::move(area), b});
