@@ -3,8 +3,12 @@ package com.pocketnt.app;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -15,12 +19,14 @@ import android.widget.FrameLayout;
 import java.util.function.Supplier;
 
 /**
- * On-screen virtual XInput gamepad overlay (left analog stick, D-pad, ABXY, LB/LT, RB/RT, Back/Start).
+ * On-screen virtual XInput gamepad overlay styled as translucent dark-glass Xbox controls:
+ * LT/LB/L3 (top-left), RT/RB/R3 (top-right), Left Stick + D-pad (bottom-left),
+ * Right Stick + ABXY (bottom-right), and View/Menu capsules (bottom-center).
  * Shares placement/resize mode and visibility rules with ScreenKeys.
  */
 final class VirtualGamepad {
     private static final float[] SCALES = {0.82f, 1.0f, 1.22f};
-    private static final float IDLE_ALPHA = 0.65f;
+    private static final float IDLE_ALPHA = 0.78f;
     private static final float DEADZONE = 0.08f;
 
     // XInput button bitmasks (matches Gamepads.java).
@@ -30,6 +36,8 @@ final class VirtualGamepad {
     private static final int BTN_DPAD_RIGHT = 0x8;
     private static final int BTN_START = 0x10;
     private static final int BTN_BACK = 0x20;
+    private static final int BTN_LS = 0x40;
+    private static final int BTN_RS = 0x80;
     private static final int BTN_LB = 0x100;
     private static final int BTN_RB = 0x200;
     private static final int BTN_A = 0x1000;
@@ -37,7 +45,16 @@ final class VirtualGamepad {
     private static final int BTN_X = 0x4000;
     private static final int BTN_Y = 0x8000;
 
-    private static final String PREF_LAYOUT = "virtual gamepad layout";
+    // Versioned key so upgraded installs receive the dual-stick reference layout cleanly.
+    private static final String PREF_LAYOUT = "virtual gamepad layout v2";
+
+    private static final int STROKE_IDLE = 0x66FFFFFF;
+    private static final int STROKE_ACTIVE = 0xE6FFFFFF;
+    private static final int STROKE_MOVE = 0xFF3B82F6;
+    private static final int FILL_TOP_IDLE = 0xA8242830;
+    private static final int FILL_BOT_IDLE = 0x99090B0F;
+    private static final int FILL_TOP_ON = 0xCC4B5568;
+    private static final int FILL_BOT_ON = 0xBB1F2633;
 
     private final FrameLayout frame;
     private final SharedPreferences prefs;
@@ -48,9 +65,9 @@ final class VirtualGamepad {
     private boolean moving;
     private boolean connected;
 
-    private int dpadBits, abxyBits, menuBits, shoulderBits;
+    private int dpadBits, abxyBits, menuBits, shoulderBits, thumbBits;
     private int ltValue, rtValue;
-    private int lxValue, lyValue;
+    private int lxValue, lyValue, rxValue, ryValue;
 
     VirtualGamepad(FrameLayout frame, SharedPreferences prefs, float density, Supplier<Gamepads> gamepads) {
         this.frame = frame;
@@ -59,12 +76,15 @@ final class VirtualGamepad {
         this.gamepads = gamepads;
         Context ctx = frame.getContext();
         clusters = new Cluster[] {
-                new StickCluster(ctx, "ls", 124, 124, 0.06f, 0.80f),
-                new DpadCluster(ctx, "dp", 112, 112, 0.05f, 0.34f),
-                new AbxyCluster(ctx, "ab", 132, 132, 0.94f, 0.80f),
-                new PairCluster(ctx, "lt", 116, 48, 0.04f, 0.07f, "LT", "LB", -1, BTN_LB),
-                new PairCluster(ctx, "rt", 116, 48, 0.96f, 0.07f, "RB", "RT", BTN_RB, -2),
-                new PairCluster(ctx, "mn", 126, 40, 0.50f, 0.05f, "BACK", "START", BTN_BACK, BTN_START),
+                new ShoulderCluster(ctx, "lt", 88, 86, 0.03f, 0.06f, true),
+                new ShoulderCluster(ctx, "rt", 88, 86, 0.97f, 0.06f, false),
+                new ThumbCluster(ctx, "l3", 44, 44, 0.03f, 0.34f, "L3", BTN_LS),
+                new ThumbCluster(ctx, "r3", 44, 44, 0.97f, 0.34f, "R3", BTN_RS),
+                new StickCluster(ctx, "ls", 128, 128, 0.06f, 0.80f, true),
+                new DpadCluster(ctx, "dp", 110, 110, 0.25f, 0.78f),
+                new StickCluster(ctx, "rs", 128, 128, 0.74f, 0.80f, false),
+                new AbxyCluster(ctx, "ab", 132, 132, 0.95f, 0.78f),
+                new MenuCluster(ctx, "mn", 138, 38, 0.50f, 0.96f),
         };
         for (Cluster c : clusters) {
             c.setVisibility(View.GONE);
@@ -112,7 +132,6 @@ final class VirtualGamepad {
 
     void color() {
         for (Cluster c : clusters) {
-            c.loadColors();
             c.setAlpha(moving || c.active() ? 1f : IDLE_ALPHA);
             c.invalidate();
         }
@@ -136,10 +155,11 @@ final class VirtualGamepad {
     }
 
     void release() {
-        boolean changed = (dpadBits | abxyBits | menuBits | shoulderBits | ltValue | rtValue | lxValue | lyValue) != 0;
-        dpadBits = abxyBits = menuBits = shoulderBits = 0;
+        boolean changed = (dpadBits | abxyBits | menuBits | shoulderBits | thumbBits | ltValue | rtValue
+                | lxValue | lyValue | rxValue | ryValue) != 0;
+        dpadBits = abxyBits = menuBits = shoulderBits = thumbBits = 0;
         ltValue = rtValue = 0;
-        lxValue = lyValue = 0;
+        lxValue = lyValue = rxValue = ryValue = 0;
         for (Cluster c : clusters) {
             c.resetInput();
             c.setAlpha(moving ? 1f : IDLE_ALPHA);
@@ -152,8 +172,8 @@ final class VirtualGamepad {
         if (!connected) return;
         Gamepads g = gamepads.get();
         if (g == null) return;
-        int buttons = dpadBits | abxyBits | menuBits | shoulderBits;
-        g.setVirtualState(buttons, ltValue, rtValue, lxValue, lyValue, 0, 0);
+        int buttons = dpadBits | abxyBits | menuBits | shoulderBits | thumbBits;
+        g.setVirtualState(buttons, ltValue, rtValue, lxValue, lyValue, rxValue, ryValue);
     }
 
     private int dp(float v) {
@@ -168,9 +188,32 @@ final class VirtualGamepad {
         return Math.max(-32768, Math.min(32767, Math.round(norm < 0 ? norm * 32768f : norm * 32767f)));
     }
 
-    private void drawCenteredText(Canvas canvas, String text, float cx, float cy, Paint paint) {
+    private static void drawCenteredText(Canvas canvas, String text, float cx, float cy, Paint paint) {
         Paint.FontMetrics fm = paint.getFontMetrics();
         canvas.drawText(text, cx, cy - (fm.ascent + fm.descent) / 2f, paint);
+    }
+
+    /** Builds a rounded polygon path using quadratic Bézier corners for clean hardware-accelerated rendering. */
+    private static void buildRoundedPoly(Path path, float[] xs, float[] ys, float radius) {
+        path.reset();
+        int n = xs.length;
+        for (int i = 0; i < n; i++) {
+            int prev = (i + n - 1) % n;
+            int next = (i + 1) % n;
+            float dx1 = xs[prev] - xs[i], dy1 = ys[prev] - ys[i];
+            float dx2 = xs[next] - xs[i], dy2 = ys[next] - ys[i];
+            float l1 = (float) Math.hypot(dx1, dy1);
+            float l2 = (float) Math.hypot(dx2, dy2);
+            float r = Math.min(radius, Math.min(l1, l2) * 0.45f);
+            float sx = xs[i] + dx1 / Math.max(1e-3f, l1) * r;
+            float sy = ys[i] + dy1 / Math.max(1e-3f, l1) * r;
+            float ex = xs[i] + dx2 / Math.max(1e-3f, l2) * r;
+            float ey = ys[i] + dy2 / Math.max(1e-3f, l2) * r;
+            if (i == 0) path.moveTo(sx, sy);
+            else path.lineTo(sx, sy);
+            path.quadTo(xs[i], ys[i], ex, ey);
+        }
+        path.close();
     }
 
     private abstract class Cluster extends View {
@@ -179,11 +222,11 @@ final class VirtualGamepad {
         int size = 1;
         float placeX, placeY;
 
-        int fillColor, lineColor, inkColor;
         final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final RectF tmpRect = new RectF();
+        final Path tmpPath = new Path();
 
         private float fromX, fromY, startX, startY;
         private boolean dragged;
@@ -199,14 +242,7 @@ final class VirtualGamepad {
             linePaint.setStyle(Paint.Style.STROKE);
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setFakeBoldText(true);
-            loadColors();
-        }
-
-        void loadColors() {
-            Context ctx = getContext();
-            fillColor = ctx.getColor(R.color.dock);
-            lineColor = ctx.getColor(R.color.dock_line);
-            inkColor = ctx.getColor(R.color.dock_ink);
+            textPaint.setColor(0xF5FFFFFF);
         }
 
         int w() {
@@ -229,12 +265,12 @@ final class VirtualGamepad {
             place();
         }
 
-        int strokeColor() {
-            return moving ? 0xFF3B82F6 : lineColor;
+        int rim(boolean down) {
+            return moving ? STROKE_MOVE : (down ? STROKE_ACTIVE : STROKE_IDLE);
         }
 
-        float strokePx() {
-            return dp(moving ? 2f : 1f);
+        float rimWidth(boolean down) {
+            return dp(moving ? 2f : (down ? 1.6f : 1.1f));
         }
 
         abstract boolean active();
@@ -284,12 +320,179 @@ final class VirtualGamepad {
         }
     }
 
-    private final class StickCluster extends Cluster {
-        private int activePointer = -1;
-        private float knobX, knobY;  // normalized -1..1 in screen coords (+Y down)
+    /** Angled dark-glass shoulder paddles: LT over LB on the left, RT over RB on the right. */
+    private final class ShoulderCluster extends Cluster {
+        private final boolean left;
+        private boolean topDown, botDown;
+        private final Path topPath = new Path();
+        private final Path botPath = new Path();
+        private Shader topIdle, topOn, botIdle, botOn;
+        private float topCenterY, botCenterY;
 
-        StickCluster(Context ctx, String id, float baseW, float baseH, float x, float y) {
+        ShoulderCluster(Context ctx, String id, float baseW, float baseH, float x, float y, boolean left) {
             super(ctx, id, baseW, baseH, x, y);
+            this.left = left;
+        }
+
+        @Override
+        boolean active() {
+            return topDown || botDown;
+        }
+
+        @Override
+        void resetInput() {
+            topDown = botDown = false;
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            float pad = dp(2);
+            float gap = dp(10);
+            float ph = (h - 2 * pad - gap) / 2f;
+            float slant = w * 0.14f;
+            float rad = dp(9);
+
+            float tTop = pad, tBot = pad + ph;
+            float[] tx = left ? new float[] {pad + slant, w - pad, w - pad, pad}
+                    : new float[] {pad, w - pad - slant, w - pad, pad};
+            float[] ty = {tTop, tTop, tBot, tBot};
+            buildRoundedPoly(topPath, tx, ty, rad);
+            topCenterY = (tTop + tBot) / 2f;
+
+            float bTop = tBot + gap, bBot = h - pad;
+            float[] bx = left ? new float[] {pad, w - pad, w - pad, pad + slant}
+                    : new float[] {pad, w - pad, w - pad - slant, pad};
+            float[] by = {bTop, bTop, bBot, bBot};
+            buildRoundedPoly(botPath, bx, by, rad);
+            botCenterY = (bTop + bBot) / 2f;
+
+            topIdle = new LinearGradient(0, tTop, 0, tBot, FILL_TOP_IDLE, FILL_BOT_IDLE, Shader.TileMode.CLAMP);
+            topOn = new LinearGradient(0, tTop, 0, tBot, FILL_TOP_ON, FILL_BOT_ON, Shader.TileMode.CLAMP);
+            botIdle = new LinearGradient(0, bTop, 0, bBot, FILL_TOP_IDLE, FILL_BOT_IDLE, Shader.TileMode.CLAMP);
+            botOn = new LinearGradient(0, bTop, 0, bBot, FILL_TOP_ON, FILL_BOT_ON, Shader.TileMode.CLAMP);
+        }
+
+        @Override
+        void handleInput(MotionEvent e) {
+            int action = e.getActionMasked();
+            int skip = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ? e.getActionIndex() : -1;
+            boolean nt = false, nb = false;
+            if (action != MotionEvent.ACTION_CANCEL) {
+                float mid = getHeight() / 2f;
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    if (i == skip) continue;
+                    if (e.getY(i) < mid) nt = true;
+                    else nb = true;
+                }
+            }
+            if (nt != topDown || nb != botDown) {
+                topDown = nt;
+                botDown = nb;
+                if (left) {
+                    ltValue = topDown ? 255 : 0;
+                    shoulderBits = botDown ? (shoulderBits | BTN_LB) : (shoulderBits & ~BTN_LB);
+                } else {
+                    rtValue = topDown ? 255 : 0;
+                    shoulderBits = botDown ? (shoulderBits | BTN_RB) : (shoulderBits & ~BTN_RB);
+                }
+                pushState();
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() / 2f;
+            textPaint.setTextSize(getHeight() * 0.165f);
+
+            fillPaint.setShader(topDown ? topOn : topIdle);
+            canvas.drawPath(topPath, fillPaint);
+            fillPaint.setShader(null);
+            linePaint.setColor(rim(topDown));
+            linePaint.setStrokeWidth(rimWidth(topDown));
+            canvas.drawPath(topPath, linePaint);
+            textPaint.setColor(topDown ? 0xFFFFFFFF : 0xE6FFFFFF);
+            drawCenteredText(canvas, left ? "LT" : "RT", cx, topCenterY, textPaint);
+
+            fillPaint.setShader(botDown ? botOn : botIdle);
+            canvas.drawPath(botPath, fillPaint);
+            fillPaint.setShader(null);
+            linePaint.setColor(rim(botDown));
+            linePaint.setStrokeWidth(rimWidth(botDown));
+            canvas.drawPath(botPath, linePaint);
+            textPaint.setColor(botDown ? 0xFFFFFFFF : 0xE6FFFFFF);
+            drawCenteredText(canvas, left ? "LB" : "RB", cx, botCenterY, textPaint);
+        }
+    }
+
+    /** Circular dark-glass L3 / R3 stick-click buttons. */
+    private final class ThumbCluster extends Cluster {
+        private final String label;
+        private final int bit;
+        private boolean down;
+        private Shader idleGrad, onGrad;
+
+        ThumbCluster(Context ctx, String id, float baseW, float baseH, float x, float y, String label, int bit) {
+            super(ctx, id, baseW, baseH, x, y);
+            this.label = label;
+            this.bit = bit;
+        }
+
+        @Override
+        boolean active() {
+            return down;
+        }
+
+        @Override
+        void resetInput() {
+            down = false;
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            idleGrad = new LinearGradient(0, 0, 0, h, FILL_TOP_IDLE, FILL_BOT_IDLE, Shader.TileMode.CLAMP);
+            onGrad = new LinearGradient(0, 0, 0, h, FILL_TOP_ON, FILL_BOT_ON, Shader.TileMode.CLAMP);
+        }
+
+        @Override
+        void handleInput(MotionEvent e) {
+            int action = e.getActionMasked();
+            int skip = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ? e.getActionIndex() : -1;
+            boolean next = action != MotionEvent.ACTION_CANCEL && e.getPointerCount() > (skip >= 0 ? 1 : 0);
+            if (next != down) {
+                down = next;
+                thumbBits = down ? (thumbBits | bit) : (thumbBits & ~bit);
+                pushState();
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            float r = Math.min(cx, cy) - dp(2);
+            fillPaint.setShader(down ? onGrad : idleGrad);
+            canvas.drawCircle(cx, cy, r, fillPaint);
+            fillPaint.setShader(null);
+            linePaint.setColor(rim(down));
+            linePaint.setStrokeWidth(rimWidth(down));
+            canvas.drawCircle(cx, cy, r, linePaint);
+            textPaint.setTextSize(r * 0.72f);
+            textPaint.setColor(down ? 0xFFFFFFFF : 0xE6FFFFFF);
+            drawCenteredText(canvas, label, cx, cy, textPaint);
+        }
+    }
+
+    /** Soft radial-gradient analog thumbstick supporting Left (LX/LY) and Right (RX/RY) axes. */
+    private final class StickCluster extends Cluster {
+        private final boolean isLeft;
+        private int activePointer = -1;
+        private float knobX, knobY;
+        private Shader baseGrad;
+
+        StickCluster(Context ctx, String id, float baseW, float baseH, float x, float y, boolean isLeft) {
+            super(ctx, id, baseW, baseH, x, y);
+            this.isLeft = isLeft;
         }
 
         @Override
@@ -303,9 +506,32 @@ final class VirtualGamepad {
             knobX = knobY = 0f;
         }
 
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            float cx = w / 2f, cy = h / 2f;
+            float r = Math.max(1f, Math.min(cx, cy) - dp(2));
+            baseGrad = new RadialGradient(cx, cy, r,
+                    new int[] {0x40101218, 0x802B303A, 0xB3161A20},
+                    new float[] {0f, 0.72f, 1f},
+                    Shader.TileMode.CLAMP);
+        }
+
+        private void setAxes(int x, int y) {
+            if (isLeft) {
+                if (x == lxValue && y == lyValue) return;
+                lxValue = x;
+                lyValue = y;
+            } else {
+                if (x == rxValue && y == ryValue) return;
+                rxValue = x;
+                ryValue = y;
+            }
+            pushState();
+        }
+
         private void updateKnob(float x, float y) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            float maxR = Math.max(1f, Math.min(cx, cy) * 0.62f);
+            float maxR = Math.max(1f, Math.min(cx, cy) * 0.56f);
             float dx = (x - cx) / maxR, dy = (y - cy) / maxR;
             float dist = (float) Math.hypot(dx, dy);
             if (dist > 1f) {
@@ -315,17 +541,13 @@ final class VirtualGamepad {
             }
             knobX = dx;
             knobY = dy;
-            int nlx = 0, nly = 0;
+            int nx = 0, ny = 0;
             if (dist > DEADZONE) {
                 float scaled = (dist - DEADZONE) / (1f - DEADZONE);
-                nlx = axis(dx / dist * scaled);
-                nly = axis(-dy / dist * scaled);  // XInput +Y is up
+                nx = axis(dx / dist * scaled);
+                ny = axis(-dy / dist * scaled);  // XInput +Y is up
             }
-            if (nlx != lxValue || nly != lyValue) {
-                lxValue = nlx;
-                lyValue = nly;
-                pushState();
-            }
+            setAxes(nx, ny);
             invalidate();
         }
 
@@ -350,19 +572,15 @@ final class VirtualGamepad {
                 case MotionEvent.ACTION_POINTER_UP:
                     if (e.getPointerId(idx) == activePointer) {
                         resetInput();
-                        lxValue = lyValue = 0;
-                        pushState();
+                        setAxes(0, 0);
                         invalidate();
                     }
                     break;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    if (activePointer != -1 || lxValue != 0 || lyValue != 0) {
-                        resetInput();
-                        lxValue = lyValue = 0;
-                        pushState();
-                        invalidate();
-                    }
+                    resetInput();
+                    setAxes(0, 0);
+                    invalidate();
                     break;
             }
         }
@@ -370,31 +588,34 @@ final class VirtualGamepad {
         @Override
         protected void onDraw(Canvas canvas) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            float baseR = Math.min(cx, cy) - dp(3);
-            float travelR = Math.min(cx, cy) * 0.62f;
-            float knobR = baseR * 0.40f;
+            float baseR = Math.min(cx, cy) - dp(2);
+            float travelR = Math.min(cx, cy) * 0.56f;
+            float knobR = baseR * 0.36f;
 
-            fillPaint.setColor(fillColor);
+            fillPaint.setShader(baseGrad);
             canvas.drawCircle(cx, cy, baseR, fillPaint);
-            linePaint.setColor(strokeColor());
-            linePaint.setStrokeWidth(strokePx());
+            fillPaint.setShader(null);
+            linePaint.setColor(moving ? STROKE_MOVE : (active() ? 0x80FFFFFF : 0x38FFFFFF));
+            linePaint.setStrokeWidth(dp(moving ? 2f : 1f));
             canvas.drawCircle(cx, cy, baseR, linePaint);
 
-            linePaint.setColor(lineColor);
-            linePaint.setStrokeWidth(dp(1));
-            canvas.drawCircle(cx, cy, baseR * 0.56f, linePaint);
-
             float kx = cx + knobX * travelR, ky = cy + knobY * travelR;
-            fillPaint.setColor(active() ? 0xFF3B82F6 : fillColor);
+            int topC = active() ? 0xE6B8BEC8 : 0xB88E94A0;
+            int botC = active() ? 0xD05A6270 : 0xA0484E58;
+            fillPaint.setShader(new RadialGradient(kx - knobR * 0.18f, ky - knobR * 0.22f, knobR * 1.15f,
+                    topC, botC, Shader.TileMode.CLAMP));
             canvas.drawCircle(kx, ky, knobR, fillPaint);
-            linePaint.setColor(active() ? 0xFFFFFFFF : strokeColor());
-            linePaint.setStrokeWidth(dp(1.5f));
+            fillPaint.setShader(null);
+            linePaint.setColor(active() ? 0xCCFFFFFF : 0x44FFFFFF);
+            linePaint.setStrokeWidth(dp(1f));
             canvas.drawCircle(kx, ky, knobR, linePaint);
         }
     }
 
+    /** Four inward-pointing pentagon arrow wedges with translucent glass outlines. */
     private final class DpadCluster extends Cluster {
         private int held;
+        private final Path upPath = new Path(), downPath = new Path(), leftPath = new Path(), rightPath = new Path();
 
         DpadCluster(Context ctx, String id, float baseW, float baseH, float x, float y) {
             super(ctx, id, baseW, baseH, x, y);
@@ -411,13 +632,41 @@ final class VirtualGamepad {
         }
 
         @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            float cx = w / 2f, cy = h / 2f;
+            float s = Math.min(w, h);
+            float pad = dp(3);
+            float halfW = s * 0.135f;
+            float tip = s * 0.13f;
+            float shoulder = s * 0.27f;
+            float rad = dp(4.5f);
+
+            // Up wedge (tip points down toward center)
+            buildRoundedPoly(upPath,
+                    new float[] {cx - halfW, cx + halfW, cx + halfW, cx, cx - halfW},
+                    new float[] {pad, pad, cy - shoulder, cy - tip, cy - shoulder}, rad);
+            // Down wedge (tip points up)
+            buildRoundedPoly(downPath,
+                    new float[] {cx, cx + halfW, cx + halfW, cx - halfW, cx - halfW},
+                    new float[] {cy + tip, cy + shoulder, h - pad, h - pad, cy + shoulder}, rad);
+            // Left wedge (tip points right)
+            buildRoundedPoly(leftPath,
+                    new float[] {pad, cx - shoulder, cx - tip, cx - shoulder, pad},
+                    new float[] {cy - halfW, cy - halfW, cy, cy + halfW, cy + halfW}, rad);
+            // Right wedge (tip points left)
+            buildRoundedPoly(rightPath,
+                    new float[] {cx + tip, cx + shoulder, w - pad, w - pad, cx + shoulder},
+                    new float[] {cy, cy - halfW, cy - halfW, cy + halfW, cy + halfW}, rad);
+        }
+
+        @Override
         void handleInput(MotionEvent e) {
             int action = e.getActionMasked();
             int skip = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ? e.getActionIndex() : -1;
             int next = 0;
             if (action != MotionEvent.ACTION_CANCEL) {
                 float cx = getWidth() / 2f, cy = getHeight() / 2f;
-                float dead = Math.min(cx, cy) * 0.22f;
+                float dead = Math.min(cx, cy) * 0.20f;
                 for (int i = 0; i < e.getPointerCount(); i++) {
                     if (i == skip) continue;
                     float dx = e.getX(i) - cx, dy = e.getY(i) - cy;
@@ -438,30 +687,22 @@ final class VirtualGamepad {
 
         @Override
         protected void onDraw(Canvas canvas) {
-            float w = getWidth(), h = getHeight(), cx = w / 2f, cy = h / 2f;
-            float arm = Math.min(w, h) * 0.30f;
-            float pad = dp(2);
-            float rad = dp(8);
-            textPaint.setTextSize(Math.min(w, h) * 0.14f);
-
-            drawArm(canvas, cx - arm / 2f, pad, cx + arm / 2f, cy - arm / 2f, rad, (held & BTN_DPAD_UP) != 0, "▲");
-            drawArm(canvas, cx - arm / 2f, cy + arm / 2f, cx + arm / 2f, h - pad, rad, (held & BTN_DPAD_DOWN) != 0, "▼");
-            drawArm(canvas, pad, cy - arm / 2f, cx - arm / 2f, cy + arm / 2f, rad, (held & BTN_DPAD_LEFT) != 0, "◀");
-            drawArm(canvas, cx + arm / 2f, cy - arm / 2f, w - pad, cy + arm / 2f, rad, (held & BTN_DPAD_RIGHT) != 0, "▶");
+            drawWedge(canvas, upPath, (held & BTN_DPAD_UP) != 0);
+            drawWedge(canvas, downPath, (held & BTN_DPAD_DOWN) != 0);
+            drawWedge(canvas, leftPath, (held & BTN_DPAD_LEFT) != 0);
+            drawWedge(canvas, rightPath, (held & BTN_DPAD_RIGHT) != 0);
         }
 
-        private void drawArm(Canvas canvas, float l, float t, float r, float b, float rad, boolean down, String label) {
-            tmpRect.set(l, t, r, b);
-            fillPaint.setColor(down ? 0xFF3B82F6 : fillColor);
-            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
-            linePaint.setColor(down ? 0xFFFFFFFF : strokeColor());
-            linePaint.setStrokeWidth(strokePx());
-            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
-            textPaint.setColor(down ? 0xFFFFFFFF : inkColor);
-            drawCenteredText(canvas, label, tmpRect.centerX(), tmpRect.centerY(), textPaint);
+        private void drawWedge(Canvas canvas, Path path, boolean down) {
+            fillPaint.setColor(down ? 0xCC60A5FA : 0x7014171D);
+            canvas.drawPath(path, fillPaint);
+            linePaint.setColor(rim(down));
+            linePaint.setStrokeWidth(rimWidth(down));
+            canvas.drawPath(path, linePaint);
         }
     }
 
+    /** Sleek monochrome dark-glass Xbox ABXY diamond with subtle accent glow on press. */
     private final class AbxyCluster extends Cluster {
         private int held;
 
@@ -480,11 +721,11 @@ final class VirtualGamepad {
         }
 
         private float radius() {
-            return Math.min(getWidth(), getHeight()) * 0.19f;
+            return Math.min(getWidth(), getHeight()) * 0.18f;
         }
 
         private float offset() {
-            return Math.min(getWidth(), getHeight()) * 0.29f;
+            return Math.min(getWidth(), getHeight()) * 0.30f;
         }
 
         @Override
@@ -495,7 +736,7 @@ final class VirtualGamepad {
             if (action != MotionEvent.ACTION_CANCEL) {
                 float cx = getWidth() / 2f, cy = getHeight() / 2f;
                 float off = offset();
-                float hitR = radius() * 1.35f;
+                float hitR = radius() * 1.40f;
                 float[][] pts = {
                         {cx, cy - off, BTN_Y},
                         {cx - off, cy, BTN_X},
@@ -522,7 +763,7 @@ final class VirtualGamepad {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
             float off = offset();
             float r = radius();
-            textPaint.setTextSize(r * 0.92f);
+            textPaint.setTextSize(r * 0.88f);
             drawFace(canvas, cx, cy - off, r, "Y", 0xFFEAB308, (held & BTN_Y) != 0);
             drawFace(canvas, cx - off, cy, r, "X", 0xFF3B82F6, (held & BTN_X) != 0);
             drawFace(canvas, cx + off, cy, r, "B", 0xFFEF4444, (held & BTN_B) != 0);
@@ -530,93 +771,118 @@ final class VirtualGamepad {
         }
 
         private void drawFace(Canvas canvas, float cx, float cy, float r, String label, int accent, boolean down) {
-            fillPaint.setColor(down ? accent : fillColor);
+            fillPaint.setShader(new RadialGradient(cx, cy - r * 0.25f, r * 1.25f,
+                    down ? (accent & 0x00FFFFFF) | 0xD8000000 : FILL_TOP_IDLE,
+                    down ? 0xCC181C24 : FILL_BOT_IDLE,
+                    Shader.TileMode.CLAMP));
             canvas.drawCircle(cx, cy, r, fillPaint);
-            linePaint.setColor(moving ? 0xFF3B82F6 : accent);
-            linePaint.setStrokeWidth(dp(moving ? 2f : 1.5f));
+            fillPaint.setShader(null);
+            linePaint.setColor(moving ? STROKE_MOVE : (down ? 0xEEFFFFFF : 0x55FFFFFF));
+            linePaint.setStrokeWidth(dp(moving ? 2f : (down ? 1.6f : 1.0f)));
             canvas.drawCircle(cx, cy, r, linePaint);
-            textPaint.setColor(down ? 0xFFFFFFFF : accent);
+            textPaint.setColor(0xF5FFFFFF);
             drawCenteredText(canvas, label, cx, cy, textPaint);
         }
     }
 
-    private final class PairCluster extends Cluster {
-        private final String leftLabel, rightLabel;
-        private final int leftBit, rightBit;  // -1 = LT, -2 = RT
-        private boolean leftDown, rightDown;
+    /** Bottom-center View (overlapping squares) and Menu (three bars) capsule buttons. */
+    private final class MenuCluster extends Cluster {
+        private boolean backDown, startDown;
+        private Shader idleGrad, onGrad;
 
-        PairCluster(Context ctx, String id, float baseW, float baseH, float x, float y,
-                    String leftLabel, String rightLabel, int leftBit, int rightBit) {
+        MenuCluster(Context ctx, String id, float baseW, float baseH, float x, float y) {
             super(ctx, id, baseW, baseH, x, y);
-            this.leftLabel = leftLabel;
-            this.rightLabel = rightLabel;
-            this.leftBit = leftBit;
-            this.rightBit = rightBit;
         }
 
         @Override
         boolean active() {
-            return leftDown || rightDown;
+            return backDown || startDown;
         }
 
         @Override
         void resetInput() {
-            leftDown = rightDown = false;
+            backDown = startDown = false;
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            idleGrad = new LinearGradient(0, 0, 0, h, FILL_TOP_IDLE, FILL_BOT_IDLE, Shader.TileMode.CLAMP);
+            onGrad = new LinearGradient(0, 0, 0, h, FILL_TOP_ON, FILL_BOT_ON, Shader.TileMode.CLAMP);
         }
 
         @Override
         void handleInput(MotionEvent e) {
             int action = e.getActionMasked();
             int skip = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ? e.getActionIndex() : -1;
-            boolean nl = false, nr = false;
+            boolean nb = false, ns = false;
             if (action != MotionEvent.ACTION_CANCEL) {
                 float mid = getWidth() / 2f;
                 for (int i = 0; i < e.getPointerCount(); i++) {
                     if (i == skip) continue;
-                    if (e.getX(i) < mid) nl = true;
-                    else nr = true;
+                    if (e.getX(i) < mid) nb = true;
+                    else ns = true;
                 }
             }
-            if (nl != leftDown || nr != rightDown) {
-                leftDown = nl;
-                rightDown = nr;
-                applyBit(leftBit, leftDown);
-                applyBit(rightBit, rightDown);
+            if (nb != backDown || ns != startDown) {
+                backDown = nb;
+                startDown = ns;
+                menuBits = (backDown ? BTN_BACK : 0) | (startDown ? BTN_START : 0);
                 pushState();
                 invalidate();
             }
         }
 
-        private void applyBit(int bit, boolean down) {
-            if (bit == -1) {
-                ltValue = down ? 255 : 0;
-            } else if (bit == -2) {
-                rtValue = down ? 255 : 0;
-            } else if (id.equals("mn")) {
-                menuBits = down ? (menuBits | bit) : (menuBits & ~bit);
-            } else {
-                shoulderBits = down ? (shoulderBits | bit) : (shoulderBits & ~bit);
-            }
-        }
-
         @Override
         protected void onDraw(Canvas canvas) {
-            float w = getWidth(), h = getHeight(), gap = dp(3), pad = dp(2);
-            float mid = w / 2f, rad = dp(10);
-            textPaint.setTextSize(Math.min(h * 0.36f, w * 0.14f));
-            drawPill(canvas, pad, pad, mid - gap, h - pad, rad, leftLabel, leftDown);
-            drawPill(canvas, mid + gap, pad, w - pad, h - pad, rad, rightLabel, rightDown);
+            float w = getWidth(), h = getHeight(), pad = dp(2);
+            float gap = dp(18);
+            float pillW = (w - 2 * pad - gap) / 2f;
+            float pillH = h - 2 * pad;
+            float rad = pillH / 2f;
+
+            // Left capsule: View / Back (two overlapping rectangles icon)
+            tmpRect.set(pad, pad, pad + pillW, pad + pillH);
+            fillPaint.setShader(backDown ? onGrad : idleGrad);
+            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
+            fillPaint.setShader(null);
+            linePaint.setColor(rim(backDown));
+            linePaint.setStrokeWidth(rimWidth(backDown));
+            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
+            drawViewIcon(canvas, tmpRect.centerX(), tmpRect.centerY(), pillH * 0.25f, backDown ? 0xFFFFFFFF : 0xE6FFFFFF);
+
+            // Right capsule: Menu / Start (three horizontal bars icon)
+            tmpRect.set(pad + pillW + gap, pad, w - pad, pad + pillH);
+            fillPaint.setShader(startDown ? onGrad : idleGrad);
+            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
+            fillPaint.setShader(null);
+            linePaint.setColor(rim(startDown));
+            linePaint.setStrokeWidth(rimWidth(startDown));
+            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
+            drawMenuIcon(canvas, tmpRect.centerX(), tmpRect.centerY(), pillH * 0.28f, startDown ? 0xFFFFFFFF : 0xE6FFFFFF);
         }
 
-        private void drawPill(Canvas canvas, float l, float t, float r, float b, float rad, String label, boolean down) {
-            tmpRect.set(l, t, r, b);
-            fillPaint.setColor(down ? 0xFF3B82F6 : fillColor);
-            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
-            linePaint.setColor(down ? 0xFFFFFFFF : strokeColor());
-            linePaint.setStrokeWidth(strokePx());
-            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
-            textPaint.setColor(down ? 0xFFFFFFFF : inkColor);
-            drawCenteredText(canvas, label, tmpRect.centerX(), tmpRect.centerY(), textPaint);
+        private void drawViewIcon(Canvas canvas, float cx, float cy, float s, int color) {
+            linePaint.setColor(color);
+            linePaint.setStrokeWidth(dp(1.5f));
+            // Back rectangle (top-left)
+            tmpRect.set(cx - s, cy - s, cx + s * 0.35f, cy + s * 0.35f);
+            canvas.drawRect(tmpRect, linePaint);
+            // Front rectangle (bottom-right)
+            tmpRect.set(cx - s * 0.35f, cy - s * 0.35f, cx + s, cy + s);
+            fillPaint.setColor(backDown ? 0xFF3E4758 : 0xFF14181F);
+            canvas.drawRect(tmpRect, fillPaint);
+            canvas.drawRect(tmpRect, linePaint);
+        }
+
+        private void drawMenuIcon(Canvas canvas, float cx, float cy, float s, int color) {
+            linePaint.setColor(color);
+            linePaint.setStrokeWidth(dp(1.8f));
+            linePaint.setStrokeCap(Paint.Cap.ROUND);
+            float dy = s * 0.62f;
+            canvas.drawLine(cx - s, cy - dy, cx + s, cy - dy, linePaint);
+            canvas.drawLine(cx - s, cy, cx + s, cy, linePaint);
+            canvas.drawLine(cx - s, cy + dy, cx + s, cy + dy, linePaint);
+            linePaint.setStrokeCap(Paint.Cap.BUTT);
         }
     }
 }
