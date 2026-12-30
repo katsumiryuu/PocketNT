@@ -60,6 +60,7 @@ struct LogicalDeviceState {
     VkDevice device = VK_NULL_HANDLE;
     u64 enabled = 0;
     u32 timestamp_bits = 0;
+    bool precise = false, statistics = false;
     struct {
         PFN_vkGetSemaphoreCounterValue counter{};
         PFN_vkWaitSemaphores wait{};
@@ -341,6 +342,7 @@ struct CommandBufferState {
     u64 pool_handle = 0;
     u64 pool_gen = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    std::pair<u64, u32> active_queries[3]{};
     u64 active_fb = 0;
     u64 active_rp = 0;
     std::vector<PendingLayoutOp> pending_layouts;
@@ -569,7 +571,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (model.vulkanMemoryModelDeviceScope) ef.host_vk12 |= kMemoryScope;
                 if (model.vulkanMemoryModelAvailabilityVisibilityChains) ef.host_vk12 |= kMemoryChains;
                 if (sync.synchronization2) ef.host_vk13 |= kSync2;
-                ef.bridge_vk12 = ef.host_vk12 & (kTimeline | kMemoryModel | kMemoryScope | kMemoryChains);
+                ef.bridge_vk12 = ef.host_vk12 & kSupportedVk12Features;
                 ef.bridge_vk13 = 0;
                 if (!(ef.bridge_vk12 & kMemoryModel)) ef.bridge_vk12 &= ~(kMemoryScope | kMemoryChains);
                 if (ef.bridge_vk12 & kTimeline) {
@@ -693,10 +695,12 @@ struct VulkanDaemon final : ControlHandler, Backend {
     }
 
 #include "submit_host.inc"
+#include "query_host.inc"
 
     i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) override {
         out.clear();
         switch (op) {
+        case Op::QueryPool: return query_pool({in, in_size}, out);
         case Op::TimelineCounter:
         case Op::TimelineSignal:
         case Op::TimelineWait: return timeline_rpc(op, {in, in_size}, out);
@@ -795,10 +799,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
             out.resize(count * sizeof(QueueFamilyPropsPayload));
             for (size_t i = 0; i < count; ++i) {
                 QueueFamilyPropsPayload p{};
-                // Expose only queue capabilities supported end-to-end by pntvk (no compute/sparse/protected/timestamps yet).
+                // Expose only queue capabilities supported end-to-end by pntvk (no compute/sparse/protected).
                 p.queue_flags = st->queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT);
                 p.queue_count = std::min<u32>(st->queues[i].queueCount, 1u);
-                p.timestamp_valid_bits = 0u;
+                p.timestamp_valid_bits = (p.queue_flags & VK_QUEUE_GRAPHICS_BIT) && st->props.limits.timestampPeriod > 0
+                    ? st->queues[i].timestampValidBits : 0u;
                 p.min_image_transfer_granularity[0] = st->queues[i].minImageTransferGranularity.width;
                 p.min_image_transfer_granularity[1] = st->queues[i].minImageTransferGranularity.height;
                 p.min_image_transfer_granularity[2] = st->queues[i].minImageTransferGranularity.depth;
@@ -1035,7 +1040,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->device = dev;
             st->queue_family = qfam;
             st->enabled = enabled;
-            st->timestamp_bits = pd->queues[qfam].timestampValidBits;
+            st->timestamp_bits = pd->props.limits.timestampPeriod > 0 ? pd->queues[qfam].timestampValidBits : 0;
+            st->precise = enabled_features.occlusionQueryPrecise;
+            st->statistics = enabled_features.pipelineStatisticsQuery;
             auto load = [&](auto& fn, const char* core, const char* ext, u32 promoted) {
                 fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
                     vkGetDeviceProcAddr(dev, pd->host_api_version >= promoted ? core : ext));
@@ -1100,6 +1107,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 for (auto& im : images.take_if(owned)) vkDestroyImage(im->device, im->image, nullptr);
                 for (auto& b : buffers.take_if(owned)) vkDestroyBuffer(b->device, b->buffer, nullptr);
                 for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
+                for (auto& q : queries.take_if(owned)) vkDestroyQueryPool(st->device, q->pool, nullptr);
                 for (auto& f : fences.take_if(owned)) vkDestroyFence(f->device, f->fence, nullptr);
                 for (auto& s : semaphores.take_if(owned)) vkDestroySemaphore(s->device, s->semaphore, nullptr);
                 for (auto& m : memories.take_if(owned)) vkFreeMemory(m->device, m->memory, nullptr);
@@ -1786,6 +1794,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = req.flags;
             if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
+            for (auto& active : st->active_queries) active = {};
             st->active_fb = 0;
             st->active_rp = 0;
             st->pending_layouts.clear();
@@ -1798,6 +1807,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto st = command_buffers.get(req.handle);
             if (!st || st->owner_device != req.device) return -1;
+            for (auto active : st->active_queries) if (active.first) return -1;
             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
         }
         case Op::CmdBeginRenderPass: {

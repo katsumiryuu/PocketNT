@@ -53,7 +53,7 @@ struct Image {
 };
 enum EventOp : u32 { CreateEventObj, DestroyEventObj, Status, Set, Reset, ResetCmd, Barrier, SetCmd, WaitCmd };
 struct Event { u64 device, handle, cmd, stage; u32 op, flags; };
-enum QueryOp : u32 { Create, Destroy, HostReset, CmdReset, Begin, End, Timestamp, Timestamp2, Results, Copy };
+enum QueryOp : u32 { Create, Destroy, HostReset, CmdReset, Begin, End, Timestamp, Timestamp2, Results, Copy, Describe };
 struct Query {
     u64 device, pool, cmd, buffer, offset, stride, stage;
     u32 op, first, count, flags, type, statistics;

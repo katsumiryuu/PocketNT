@@ -1528,6 +1528,7 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
 }
 
 #include "submit_guest.inc"
+#include "query_guest.inc"
 
 struct VkWin32SurfaceCreateInfoKHRAbi {
     uint32_t sType;
@@ -2559,6 +2560,24 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkSignalSemaphore);
     if (!std::strcmp(name, "vkWaitSemaphores") || !std::strcmp(name, "vkWaitSemaphoresKHR"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkWaitSemaphores);
+    if (!std::strcmp(name, "vkCreateQueryPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateQueryPool);
+    if (!std::strcmp(name, "vkDestroyQueryPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyQueryPool);
+    if (!std::strcmp(name, "vkResetQueryPool") || !std::strcmp(name, "vkResetQueryPoolEXT"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkResetQueryPool);
+    if (!std::strcmp(name, "vkCmdResetQueryPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResetQueryPool);
+    if (!std::strcmp(name, "vkCmdBeginQuery"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginQuery);
+    if (!std::strcmp(name, "vkCmdEndQuery"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndQuery);
+    if (!std::strcmp(name, "vkCmdWriteTimestamp"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdWriteTimestamp);
+    if (!std::strcmp(name, "vkCmdCopyQueryPoolResults"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyQueryPoolResults);
+    if (!std::strcmp(name, "vkGetQueryPoolResults"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetQueryPoolResults);
     if (std::strcmp(name, "vkCreateSemaphore") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateSemaphore);
     if (std::strcmp(name, "vkDestroySemaphore") == 0)

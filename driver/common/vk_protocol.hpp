@@ -1071,7 +1071,7 @@ constexpr u32 kVkBufferUsageIndirectBufferBit = 0x100u;
 // Excluded (not yet implemented in bridge/pipeline): independentBlend(3), geometryShader(4), tessellationShader(5),
 // sampleRateShading(6), dualSrcBlend(7), logicOp(8), drawIndirectFirstInstance(10),
 // depthClamp(11), depthBiasClamp(12), fillModeNonSolid(13), depthBounds(14), alphaToOne(17), multiViewport(18),
-// occlusionQueryPrecise(23), pipelineStatisticsQuery(24), shaderTessellationAndGeometryPointSize(27),
+// shaderTessellationAndGeometryPointSize(27),
 // shaderStorageImageMultisample(30), shaderResourceResidency(42), sparse*(44..52), variableMultisampleRate(53),
 // inheritedQueries(54).
 constexpr u64 kSupportedFeaturesLo =
@@ -1085,6 +1085,8 @@ constexpr u64 kSupportedFeaturesLo =
     (1ull << 20) |  // textureCompressionETC2
     (1ull << 21) |  // textureCompressionASTC_LDR
     (1ull << 22) |  // textureCompressionBC
+    (1ull << 23) |  // occlusionQueryPrecise
+    (1ull << 24) |  // pipelineStatisticsQuery
     (1ull << 25) |  // vertexPipelineStoresAndAtomics
     (1ull << 26) |  // fragmentStoresAndAtomics
     (1ull << 28) |  // shaderImageGatherExtended
