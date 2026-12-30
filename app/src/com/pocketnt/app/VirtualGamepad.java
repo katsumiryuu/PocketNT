@@ -21,7 +21,7 @@ import java.util.function.Supplier;
 /**
  * On-screen virtual XInput gamepad overlay styled as translucent dark-glass Xbox controls:
  * LT/LB/L3 (top-left), RT/RB/R3 (top-right), Left Stick + D-pad (bottom-left),
- * Right Stick + ABXY (bottom-right), and View/Menu capsules (bottom-center).
+ * Right Stick + ABXY (bottom-right), and BACK/START Xbox capsules (bottom-center).
  * Shares placement/resize mode and visibility rules with ScreenKeys.
  */
 final class VirtualGamepad {
@@ -84,7 +84,7 @@ final class VirtualGamepad {
                 new DpadCluster(ctx, "dp", 110, 110, 0.25f, 0.78f),
                 new StickCluster(ctx, "rs", 128, 128, 0.74f, 0.80f, false),
                 new AbxyCluster(ctx, "ab", 132, 132, 0.95f, 0.78f),
-                new MenuCluster(ctx, "mn", 138, 38, 0.50f, 0.96f),
+                new MenuCluster(ctx, "mn", 176, 38, 0.50f, 0.96f),
         };
         for (Cluster c : clusters) {
             c.setVisibility(View.GONE);
@@ -808,7 +808,7 @@ final class VirtualGamepad {
         }
     }
 
-    /** Bottom-center View (overlapping squares) and Menu (three bars) capsule buttons. */
+    /** Bottom-center Xbox BACK (View icon) and START (Menu icon) capsule buttons. */
     private final class MenuCluster extends Cluster {
         private boolean backDown, startDown;
         private Shader idleGrad, onGrad;
@@ -862,46 +862,64 @@ final class VirtualGamepad {
             float pillW = (w - 2 * pad - gap) / 2f;
             float pillH = h - 2 * pad;
             float rad = pillH / 2f;
+            textPaint.setTextSize(pillH * 0.34f);
 
-            // Left capsule: View / Back (two overlapping rectangles icon)
+            // Left capsule: Xbox View / BACK (BTN_BACK)
             tmpRect.set(pad, pad, pad + pillW, pad + pillH);
-            fillPaint.setShader(backDown ? onGrad : idleGrad);
-            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
-            fillPaint.setShader(null);
-            linePaint.setColor(rim(backDown));
-            linePaint.setStrokeWidth(rimWidth(backDown));
-            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
-            drawViewIcon(canvas, tmpRect.centerX(), tmpRect.centerY(), pillH * 0.25f, backDown ? 0xFFFFFFFF : 0xE6FFFFFF);
+            drawPill(canvas, tmpRect, rad, backDown, "BACK", true);
 
-            // Right capsule: Menu / Start (three horizontal bars icon)
+            // Right capsule: Xbox Menu / START (BTN_START)
             tmpRect.set(pad + pillW + gap, pad, w - pad, pad + pillH);
-            fillPaint.setShader(startDown ? onGrad : idleGrad);
-            canvas.drawRoundRect(tmpRect, rad, rad, fillPaint);
+            drawPill(canvas, tmpRect, rad, startDown, "START", false);
+        }
+
+        private void drawPill(Canvas canvas, RectF rect, float rad, boolean down, String label, boolean viewIcon) {
+            fillPaint.setShader(down ? onGrad : idleGrad);
+            canvas.drawRoundRect(rect, rad, rad, fillPaint);
             fillPaint.setShader(null);
-            linePaint.setColor(rim(startDown));
-            linePaint.setStrokeWidth(rimWidth(startDown));
-            canvas.drawRoundRect(tmpRect, rad, rad, linePaint);
-            drawMenuIcon(canvas, tmpRect.centerX(), tmpRect.centerY(), pillH * 0.28f, startDown ? 0xFFFFFFFF : 0xE6FFFFFF);
+            linePaint.setColor(rim(down));
+            linePaint.setStrokeWidth(rimWidth(down));
+            canvas.drawRoundRect(rect, rad, rad, linePaint);
+
+            float pillH = rect.height();
+            float iconR = pillH * 0.16f;
+            float iconW = iconR * 2f;
+            float iconGap = pillH * 0.16f;
+            float textW = textPaint.measureText(label);
+            float startX = rect.centerX() - (iconW + iconGap + textW) / 2f;
+            float cy = rect.centerY();
+            int fg = down ? 0xFFFFFFFF : 0xE6FFFFFF;
+
+            if (viewIcon) drawViewIcon(canvas, startX + iconR, cy, iconR, fg);
+            else drawMenuIcon(canvas, startX + iconR, cy, iconR, fg);
+
+            textPaint.setColor(fg);
+            drawCenteredText(canvas, label, startX + iconW + iconGap + textW / 2f, cy, textPaint);
         }
 
         private void drawViewIcon(Canvas canvas, float cx, float cy, float s, int color) {
             linePaint.setColor(color);
-            linePaint.setStrokeWidth(dp(1.5f));
-            // Back rectangle (top-left)
-            tmpRect.set(cx - s, cy - s, cx + s * 0.35f, cy + s * 0.35f);
-            canvas.drawRect(tmpRect, linePaint);
-            // Front rectangle (bottom-right)
-            tmpRect.set(cx - s * 0.35f, cy - s * 0.35f, cx + s, cy + s);
-            fillPaint.setColor(backDown ? 0xFF3E4758 : 0xFF14181F);
-            canvas.drawRect(tmpRect, fillPaint);
+            linePaint.setStrokeWidth(Math.max(dp(1f), s * 0.24f));
+            linePaint.setStrokeJoin(Paint.Join.MITER);
+            // Draw only the visible outer L-outline of the back square so glass stays translucent.
+            float bl = cx - s, bt = cy - s, br = cx + s * 0.30f, bb = cy + s * 0.30f;
+            float fl = cx - s * 0.30f, ft = cy - s * 0.30f, fr = cx + s, fb = cy + s;
+            tmpPath.reset();
+            tmpPath.moveTo(fl, bb);
+            tmpPath.lineTo(bl, bb);
+            tmpPath.lineTo(bl, bt);
+            tmpPath.lineTo(br, bt);
+            tmpPath.lineTo(br, ft);
+            canvas.drawPath(tmpPath, linePaint);
+            tmpRect.set(fl, ft, fr, fb);
             canvas.drawRect(tmpRect, linePaint);
         }
 
         private void drawMenuIcon(Canvas canvas, float cx, float cy, float s, int color) {
             linePaint.setColor(color);
-            linePaint.setStrokeWidth(dp(1.8f));
+            linePaint.setStrokeWidth(Math.max(dp(1.1f), s * 0.26f));
             linePaint.setStrokeCap(Paint.Cap.ROUND);
-            float dy = s * 0.62f;
+            float dy = s * 0.65f;
             canvas.drawLine(cx - s, cy - dy, cx + s, cy - dy, linePaint);
             canvas.drawLine(cx - s, cy, cx + s, cy, linePaint);
             canvas.drawLine(cx - s, cy + dy, cx + s, cy + dy, linePaint);
