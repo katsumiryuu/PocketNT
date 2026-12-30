@@ -10,5 +10,7 @@ NTSTATUS gpu_escape(::gpu::Escape& e);
 u32 gpu_submitted();
 bool gpu_done(u32 serial);
 void gpu_wait(u32 serial);
+void gpu_zc_set_want(bool want);
+bool gpu_zc_take_frame();
 
 }  // namespace pn::win32k

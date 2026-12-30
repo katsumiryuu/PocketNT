@@ -844,16 +844,25 @@ NTSYS(NtGdiDdDDIPresent) {
     }
     Rect to = *gp<Rect>(p + 0x20), from = *gp<Rect>(p + 0x30);
     PN_TRACE("    from %d,%d,%d,%d to %d,%d,%d,%d", from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom);
+    auto now_us = [] {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return u64(ts.tv_sec) * 1000000ull + u64(ts.tv_nsec) / 1000ull;
+    };
+    const u64 t_start = now_us();
     {
         std::unique_lock lk(g_mu);  // the frame has to be drawn
         if (!g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->pending == 0 && ctx->work.empty(); }))
             PN_INFO("[dxgk] a frame is not ready after 500 ms");
     }
-    std::vector<u32> made;
-    if (other_bits) to_8_bits(a, src->memory, made);
+    const u64 t_wait = now_us();
     // A flip without a window and without a token is of a program that has the whole screen for itself.
     const bool whole = (flags & 4) && !*gp<u64>(p + 8) && !*gp<u32>(p + 0x168);
-    if (!(flags & 1) && !*gp<u64>(p + 8) && !whole) return present_composed(p, flags, src, rgba, made);  // not Blt
+    if (!(flags & 1) && !*gp<u64>(p + 8) && !whole) {
+        std::vector<u32> made;
+        if (other_bits) to_8_bits(a, src->memory, made);
+        return present_composed(p, flags, src, rgba, made);  // not Blt
+    }
     UserGuard lock;
     Window* w = whole ? whole_screen_window() : window(*gp<u64>(p + 8));
     if (!w && whole) return frame_done(p), st::SUCCESS;  // minimized: nobody sees it
@@ -874,35 +883,78 @@ NTSYS(NtGdiDdDDIPresent) {
         if (!part.empty()) from = part;
         if (*gp<float>(p + 0x1F0) > 0 && cx > 0 && cy > 0) beside = to, to = Rect{0, 0, cx, cy};
     }
-    auto b = std::make_shared<Bitmap>();
-    b->width = static_cast<i32>(a.width);
-    b->height = static_cast<i32>(a.height);
-    b->dib_bits = other_bits ? reinterpret_cast<u64>(made.data()) : src->memory;
-    b->dib_stride = other_bits ? static_cast<i32>(a.width * 4) : a.pitch;
+    const u32 cur_pid = current_pid();
+    const bool zc_eligible = !other_bits && display().mode_pid == cur_pid && w->pid == cur_pid && view_of(w) == 0 &&
+                             w->rect().width() >= screen_w() && w->rect().height() >= screen_h() &&
+                             from.left == 0 && from.top == 0 && from.right == i32(a.width) && from.bottom == i32(a.height) &&
+                             to.width() >= screen_w() && to.height() >= screen_h() && beside.empty();
+    if (zc_eligible) {
+        display().zc_w.store(a.width, std::memory_order_relaxed);
+        display().zc_h.store(a.height, std::memory_order_relaxed);
+        display().zc_pid.store(cur_pid, std::memory_order_release);
+        gpu_zc_set_want(display().zc_shown.load(std::memory_order_acquire) != 0);
+    } else {
+        if (display().zc_pid.load(std::memory_order_relaxed) == cur_pid)
+            display().zc_pid.store(0, std::memory_order_release);
+        gpu_zc_set_want(false);
+    }
+    const bool zc_taken = gpu_zc_take_frame();
     const u32 seq = s_present_log.fetch_add(1, std::memory_order_relaxed);
-    if (seq < 6) {
-        u32 px0 = 0, pxm = 0;
-        if (b->width > 0 && b->height > 0 && b->dib_bits && u64(b->dib_stride) >= u64(b->width) * 4) {
-            const auto* row0 = reinterpret_cast<const u32*>(b->dib_bits);
-            const auto* rowm = reinterpret_cast<const u32*>(b->dib_bits + u64(b->height / 2) * u64(b->dib_stride));
-            px0 = row0[0];
-            pxm = rowm[b->width / 2];
+    if (!zc_taken) {
+        std::vector<u32> made;
+        if (other_bits) to_8_bits(a, src->memory, made);
+        auto b = std::make_shared<Bitmap>();
+        b->width = static_cast<i32>(a.width);
+        b->height = static_cast<i32>(a.height);
+        b->dib_bits = other_bits ? reinterpret_cast<u64>(made.data()) : src->memory;
+        b->dib_stride = other_bits ? static_cast<i32>(a.width * 4) : a.pitch;
+        if (seq < 6) {
+            u32 px0 = 0, pxm = 0;
+            if (b->width > 0 && b->height > 0 && b->dib_bits && u64(b->dib_stride) >= u64(b->width) * 4) {
+                const auto* row0 = reinterpret_cast<const u32*>(b->dib_bits);
+                const auto* rowm = reinterpret_cast<const u32*>(b->dib_bits + u64(b->height / 2) * u64(b->dib_stride));
+                px0 = row0[0];
+                pxm = rowm[b->width / 2];
+            }
+            PN_INFO("[dxgk] present #%u: hwnd=%llx whole=%d zc=0 elig=%d %dx%d fmt=%u flags=%x from=%d,%d,%d,%d to=%d,%d,%d,%d px0=%08x pxm=%08x",
+                    seq + 1, static_cast<unsigned long long>(w->hwnd), whole ? 1 : 0, zc_eligible ? 1 : 0, b->width, b->height, a.format, flags,
+                    from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom, px0, pxm);
         }
-        PN_INFO("[dxgk] present #%u: hwnd=%llx whole=%d %dx%d fmt=%u flags=%x from=%d,%d,%d,%d to=%d,%d,%d,%d px0=%08x pxm=%08x",
-                seq + 1, static_cast<unsigned long long>(w->hwnd), whole ? 1 : 0, b->width, b->height, a.format, flags,
-                from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom, px0, pxm);
-    }
-    u64 h = window_dc(w, false);
-    if (auto d = dc_get(h)) {
-        put_frame(*d, to, *b, from, rgba);
-        if (beside.right > to.right || beside.bottom > to.bottom) {
-            u32 color = 0xFF;
-            for (u32 i = 0; i < 3; ++i) color = color << 8 | static_cast<u32>(std::clamp(gp<float>(p + 0x1E4)[i], 0.0f, 1.0f) * 255 + 0.5f);
-            fill(*d, {to.right, 0, beside.right, beside.bottom}, color);
-            fill(*d, {0, to.bottom, std::min(to.right, beside.right), beside.bottom}, color);
+        u64 h = window_dc(w, false);
+        if (auto d = dc_get(h)) {
+            put_frame(*d, to, *b, from, rgba);
+            if (beside.right > to.right || beside.bottom > to.bottom) {
+                u32 color = 0xFF;
+                for (u32 i = 0; i < 3; ++i) color = color << 8 | static_cast<u32>(std::clamp(gp<float>(p + 0x1E4)[i], 0.0f, 1.0f) * 255 + 0.5f);
+                fill(*d, {to.right, 0, beside.right, beside.bottom}, color);
+                fill(*d, {0, to.bottom, std::min(to.right, beside.right), beside.bottom}, color);
+            }
         }
+        release_dc(h);
+    } else if (seq < 6) {
+        PN_INFO("[dxgk] present #%u: hwnd=%llx whole=%d zc=1 %ux%u fmt=%u flags=%x",
+                seq + 1, static_cast<unsigned long long>(w->hwnd), whole ? 1 : 0, a.width, a.height, a.format, flags);
     }
-    release_dc(h);
+    const u64 t_end = now_us();
+    static u64 s_win = 0, s_wait = 0, s_put = 0, s_tot = 0;
+    static u32 s_frames = 0, s_zc = 0;
+    if (!s_win) s_win = t_start;
+    s_wait += (t_wait - t_start);
+    if (!zc_taken) s_put += (t_end - t_wait);
+    s_tot += (t_end - t_start);
+    s_frames += 1;
+    if (zc_taken) s_zc += 1;
+    if (s_frames >= 120) {
+        const u64 el = std::max<u64>(1, t_end - s_win);
+        PN_INFO("[dxgk] perf: %u frames in %llu ms (%.1f fps), avg wait=%.2f ms, put=%.2f ms, total=%.2f ms, zc=%u/%u",
+                s_frames, static_cast<unsigned long long>(el / 1000), double(s_frames) * 1e6 / double(el),
+                double(s_wait) / (1000.0 * s_frames),
+                s_frames > s_zc ? double(s_put) / (1000.0 * (s_frames - s_zc)) : 0.0,
+                double(s_tot) / (1000.0 * s_frames), s_zc, s_frames);
+        s_win = t_end;
+        s_wait = s_put = s_tot = 0;
+        s_frames = s_zc = 0;
+    }
     if (!(flags & 1)) frame_done(p);
     return st::SUCCESS;
 }

@@ -78,6 +78,8 @@ final class Session implements Link.Listener {
     private String told;                  // what the shell knows of the edge and the theme
     private final Gamepads gamepads;
     private int edge;                     // see PanelActivity.edge()
+    private ZeroCopy zc;
+    private volatile boolean zcMode;
 
     private Session(Context app) {
         this.app = app;
@@ -117,13 +119,37 @@ final class Session implements Link.Listener {
         if (running()) return;
         if (link != null) link.close();
         link = null;
+        if (zc != null) {
+            zc.close();
+            zc = null;
+        }
+        zcMode = false;
         kernel.killStrays();
         windows.clear();
         icons.clear();
         frontWindow = 0;
         shellThere = false;
         this.dpi = dpi;
-        kernel.start(width, height, dpi, () -> main.postDelayed(() -> {
+        String zcName = "pocketnt.zc." + android.os.Process.myPid() + "." + System.nanoTime();
+        zc = ZeroCopy.start(zcName, new ZeroCopy.Listener() {
+            @Override
+            public void onZcFrame(int slot, int gen, Bitmap frame) {
+                MainActivity d = desktop;
+                ZeroCopy cur = zc;
+                if (cur != null && zcMode && !external.isActive() && d != null && d.panel != null && d.isShown()) {
+                    d.panel.showZc(cur, slot, gen, frame);
+                } else if (cur != null) {
+                    cur.releaseImmediate(slot, gen);
+                }
+            }
+
+            @Override
+            public void onZcReset() {
+                MainActivity d = desktop;
+                if (d != null && d.panel != null) d.panel.setZcMode(false);
+            }
+        });
+        kernel.start(width, height, dpi, zc != null ? zc.socketName() : null, () -> main.postDelayed(() -> {
             // When it ends before there is a connection, nothing else tells.
             if (link != null && link == started && !link.ended()) onLost();
         }, 500));
@@ -173,6 +199,11 @@ final class Session implements Link.Listener {
         if (sleep.asleep() && link != null) link.signalGroup(false);
         if (link != null) link.close();
         link = null;
+        if (zc != null) {
+            zc.close();
+            zc = null;
+        }
+        zcMode = false;
         kernel.stop();
         ended();
     }
@@ -207,6 +238,12 @@ final class Session implements Link.Listener {
     };
 
     private void ended() {
+        if (zc != null) {
+            zc.close();
+            zc = null;
+        }
+        zcMode = false;
+        if (desktop != null && desktop.panel != null) desktop.panel.setZcMode(false);
         sleep.ended();
         external.stopMonitoring();
         if (watchingBattery) {
@@ -416,6 +453,16 @@ final class Session implements Link.Listener {
         if (external.isActive()) external.onFrame(frame);
         MainActivity d = desktop;
         if (d != null) d.onFrame(frame);
+    }
+
+    @Override
+    public void onZcMode(boolean on, int width, int height) {
+        zcMode = on;
+        ZeroCopy cur = zc;
+        boolean useZc = on && !external.isActive();
+        if (cur != null) cur.setActive(useZc);
+        MainActivity d = desktop;
+        if (d != null && d.panel != null) d.panel.setZcMode(useZc);
     }
 
     @Override

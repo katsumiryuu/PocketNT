@@ -103,6 +103,19 @@ void gpu_wait(u32 serial) {
         gpu_escape(e);
     }
 }
+void gpu_zc_set_want(bool want) {
+    if (!g_header) return;
+    __atomic_store_n(&g_header->zc_want, want ? 1u : 0u, __ATOMIC_RELEASE);
+}
+bool gpu_zc_take_frame() {
+    if (!g_header || g_header->lost) return false;
+    if (!__atomic_load_n(&g_header->zc_active, __ATOMIC_ACQUIRE)) return false;
+    static u32 s_last_zc_frames = 0;
+    const u32 cur = __atomic_load_n(&g_header->zc_frames, __ATOMIC_ACQUIRE);
+    if (cur == s_last_zc_frames) return false;
+    s_last_zc_frames = cur;
+    return true;
+}
 
 NTSTATUS gpu_escape(Escape& e) {
     if (e.op == Escape::Connect) return connect(e);

@@ -151,6 +151,8 @@ struct Client {
     Rect unseen;           // of a view: what changed since it was drawn
     u64 told_at = 0;
     bool late = false;     // it took too long to copy, and is not waited for until it has caught up
+    bool zc_sent = false;
+    u32 zc_sent_w = 0, zc_sent_h = 0;
     ~Client() {
         if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
         if (memory >= 0) ::close(memory);
@@ -993,6 +995,35 @@ i64 now_us() {
                 unseen = Rect{};
                 display().reading = 0;
             }
+            bool zc_ok = false;
+            u32 zc_fw = 0, zc_fh = 0;
+            if (!path && ready() && !seen_by_nobody && display().mode_pid) {
+                const u32 mp = display().mode_pid;
+                const u32 zp = display().zc_pid.load(std::memory_order_acquire);
+                if (zp == mp) {
+                    for (Window* w = desktop()->first_child(); w; w = w->next()) {
+                        if (!w->visible() || !w->surf || w->destroying || view_of(w) != 0) continue;
+                        if (w->cls && str(w->cls->name) == u"Shell_TrayWnd") continue;
+                        if (w->layered && !(w->layered & 8)) continue;
+                        if (w->style() & WS_MINIMIZE) continue;
+                        const Rect r = w->rect();
+                        if (r.width() <= 1 || r.height() <= 1) continue;
+                        if (w->pid == mp && !w->overlays && glass_region(w).empty() &&
+                            r.width() >= g_w && r.height() >= g_h && !(w->layered & ~0x88 && !((w->layered & 7) == 2 && w->alpha == 255))) {
+                            Rect caret_r;
+                            if (!caret_position(caret_r)) {
+                                zc_fw = display().zc_w.load(std::memory_order_relaxed);
+                                zc_fh = display().zc_h.load(std::memory_order_relaxed);
+                                zc_ok = (zc_fw > 0 && zc_fh > 0);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            const u32 prev_zc = display().zc_shown.exchange(zc_ok ? 1u : 0u, std::memory_order_release);
+            if (prev_zc && !zc_ok && !seen_by_nobody && !desktop_held)
+                dirty = Rect{0, 0, g_w, g_h};
             g_to = {reinterpret_cast<u32*>(g_frame + kFrameHeader), g_w, g_h, 0};
             if (!dirty.empty()) {
                 if (ready()) {  // what is beside a maximized window goes with its last column
@@ -1003,6 +1034,35 @@ i64 now_us() {
                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
                 compose(dirty, !path);
                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
+            }
+            for (auto& c : all) {
+                if (!c->known || c->view) continue;
+                const u32 want_w = zc_ok ? zc_fw : 0, want_h = zc_ok ? zc_fh : 0;
+                if (c->zc_sent != zc_ok || c->zc_sent_w != want_w || c->zc_sent_h != want_h) {
+                    c->zc_sent = zc_ok;
+                    c->zc_sent_w = want_w;
+                    c->zc_sent_h = want_h;
+                    own[c.get()].push_back(zc_ok ? numbers('Z', {1, static_cast<i32>(want_w), static_cast<i32>(want_h)}) : std::string("Z 0"));
+                }
+            }
+        }
+        static u64 s_host_win = 0, s_host_comp = 0;
+        static u32 s_host_frames = 0, s_host_held = 0;
+        if (desktop_held) s_host_held += 1;
+        if (!dirty.empty()) {
+            const u64 now_c = static_cast<u64>(now_us());
+            if (!s_host_win) s_host_win = static_cast<u64>(began);
+            s_host_comp += (now_c - static_cast<u64>(began));
+            s_host_frames += 1;
+            if (s_host_frames >= 120) {
+                const u64 el = std::max<u64>(1, now_c - s_host_win);
+                logf("[host] perf: %u composed in %llu ms (%.1f fps), avg compose=%.2f ms, held=%u",
+                     s_host_frames, static_cast<unsigned long long>(el / 1000),
+                     double(s_host_frames) * 1e6 / double(el),
+                     double(s_host_comp) / (1000.0 * s_host_frames), s_host_held);
+                s_host_win = now_c;
+                s_host_comp = 0;
+                s_host_frames = s_host_held = 0;
             }
         }
         for (auto& c : all)

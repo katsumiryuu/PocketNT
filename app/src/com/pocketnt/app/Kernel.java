@@ -217,6 +217,10 @@ final class Kernel {
      * itself, on a thread of its own.
      */
     synchronized void start(int width, int height, int dpi, Runnable ended) throws IOException {
+        start(width, height, dpi, null, ended);
+    }
+
+    synchronized void start(int width, int height, int dpi, String zcSocket, Runnable ended) throws IOException {
         stop();
         String unfit = unfit(ctx);
         if (unfit != null) throw new IOException(unfit);
@@ -251,6 +255,8 @@ final class Kernel {
         pb.environment().put("POCKETNT_LOGTIME", "1");
         pb.environment().put("POCKETNT_GPU_HOOK_DIR", ctx.getApplicationInfo().nativeLibraryDir);
         pb.environment().put("POCKETNT_GPU_TMP_DIR", ctx.getCacheDir().getAbsolutePath());
+        if (zcSocket != null && !zcSocket.isEmpty())
+            pb.environment().put("POCKETNT_ZC_SOCKET", zcSocket);
         VulkanDriver.Entry vkDriver = VulkanDriver.selected(ctx);
         if (vkDriver != null) {
             pb.environment().put("POCKETNT_VK_DRIVER", vkDriver.soFile.getAbsolutePath());

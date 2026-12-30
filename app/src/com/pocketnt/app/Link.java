@@ -40,6 +40,9 @@ final class Link {
         /** A part of the frame changed, or the frame is new. */
         default void onFrame(Bitmap frame) { }
 
+        /** Whether zero-copy AHardwareBuffer frames are active for the desktop. */
+        default void onZcMode(boolean on, int width, int height) { }
+
         /** Where the caret is, and the window it is in; empty when there is none. */
         default void onCaret(Rect caret, Rect window) { }
 
@@ -373,6 +376,11 @@ final class Link {
             case 'I':
                 listener.onImage(line);
                 break;
+            case 'Z': {
+                int[] v = numbers(line);
+                listener.onZcMode(v[0] != 0, v.length > 1 ? v[1] : 0, v.length > 2 ? v[2] : 0);
+                break;
+            }
             case 'p':
                 listener.onClipboard(unescape(line.substring(2)));
                 break;
@@ -402,10 +410,14 @@ final class Link {
         canvas.drawBitmap(frame, null, to, paint);
     }
 
+    private long perfWinNs, perfWaitNs, perfCopyNs;
+    private int perfFrames, perfFull;
+
     /** Copies a part of the shared RGBA frame (swapped to RGBA_8888 in host.cpp via NEON) into an idle pooled bitmap, and shows it. */
     private void copy(int x, int y, int w, int h) {
         if (sharedBytes == null || frame == null || w <= 0 || h <= 0) return;
         if (x < 0 || y < 0 || x + w > frameW || y + h > frameH) return;
+        final long t0 = System.nanoTime();
         final boolean full = x == 0 && y == 0 && w == frameW && h == frameH && w * 4 == strideBytes;
         final int rowBytes = w * 4;
         final int needed = rowBytes * h;
@@ -425,6 +437,7 @@ final class Link {
             send("g");  // the host waits for it before it draws the next picture into the same memory
         }
 
+        final long tw0 = System.nanoTime();
         int nextIdx;
         Bitmap target;
         synchronized (DRAWN) {
@@ -441,6 +454,7 @@ final class Link {
                 return;
             }
         }
+        final long tw1 = System.nanoTime();
 
         if (full) {
             sharedBytes.clear();
@@ -459,6 +473,23 @@ final class Link {
             if (patch == null || patch.getWidth() != w || patch.getHeight() != h) patch = blank(w, h);
             patch.copyPixelsFromBuffer(patchBytes);
             c.drawBitmap(patch, x, y, SRC_PAINT);
+        }
+
+        final long t1 = System.nanoTime();
+        if (perfWinNs == 0) perfWinNs = t0;
+        perfWaitNs += (tw1 - tw0);
+        perfCopyNs += (t1 - t0) - (tw1 - tw0);
+        perfFrames++;
+        if (full) perfFull++;
+        if (perfFrames >= 120) {
+            long el = Math.max(1L, t1 - perfWinNs);
+            Log.i(Kernel.TAG, String.format(java.util.Locale.US,
+                    "[link] perf: %d frames in %.0f ms (%.1f fps), avg wait=%.2f ms, copy=%.2f ms, full=%d/%d",
+                    perfFrames, el / 1e6, perfFrames * 1e9 / el,
+                    perfWaitNs / (1e6 * perfFrames), perfCopyNs / (1e6 * perfFrames), perfFull, perfFrames));
+            perfWinNs = t1;
+            perfWaitNs = perfCopyNs = 0;
+            perfFrames = perfFull = 0;
         }
 
         changedSince[nextIdx].setEmpty();

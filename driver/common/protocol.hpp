@@ -32,6 +32,12 @@ struct Header {
     volatile u32 submitted;  // the last submission that was given to the GPU
     u32 max_samples;         // bits: 2, 4, 8
     u64 timestamp_frequency;
+    volatile u32 zc_want;          // kernel/host sets 1 when a fullscreen window is eligible for zero-copy present
+    volatile u32 zc_active;        // pntgpu sets 1 while AHardwareBuffer zero-copy path is active
+    volatile u32 zc_width;         // active zero-copy swapchain width
+    volatile u32 zc_height;        // active zero-copy swapchain height
+    volatile u32 zc_frames;        // incremented by pntgpu completion thread after each zero-copy present
+    volatile u32 zc_done_serial;   // latest submission serial presented via zero-copy
     u8 formats[192];         // Features of each DXGI format
 };
 enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, Decoded = 64, Filtered = 128 };
@@ -167,6 +173,20 @@ struct DeviceInfo {
         u32 flags = 0;
         u32 reserved = 0;
     } heaps[kMaxHeaps] = {};
+};
+
+// Sent over POCKETNT_ZC_SOCKET from pntgpu to libpntbuf.so (Android).
+// kind='A' is immediately followed by AHardwareBuffer_sendHandleToUnixSocket().
+// kind='P' tells Android slot is complete and ready to display.
+// kind='C' resets/clears the current swapchain generation.
+struct ZcMsg {
+    static constexpr u32 kMagic = 0x505A4331;  // "1CZP"
+    u32 magic;
+    u16 kind;
+    u16 slot;
+    u32 width;
+    u32 height;
+    u32 gen;
 };
 
 }  // namespace gpu

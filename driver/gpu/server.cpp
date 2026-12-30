@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -50,6 +52,12 @@
 using namespace gpu;
 
 namespace {
+
+inline u64 now_us() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return u64(t.tv_sec) * 1000000ull + u64(t.tv_nsec) / 1000ull;
+}
 
 void log(const char* f, ...) __attribute__((format(printf, 1, 2)));
 void log(const char* f, ...) {
@@ -110,6 +118,8 @@ bool g_divisor = false, g_null = false;
 // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
 bool g_old = false;
 bool g_dma_buf = false;
+bool g_has_ahb = false;
+bool g_foreign_ext = false;
 PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
 PFN_vkGetAndroidHardwareBufferPropertiesANDROID p_android;
 VkPhysicalDeviceFeatures g_can;
@@ -256,7 +266,10 @@ void init_device() {
         return false;
     };
     if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
-    if (want("VK_ANDROID_external_memory_android_hardware_buffer")) want("VK_EXT_queue_family_foreign");
+    if (want("VK_ANDROID_external_memory_android_hardware_buffer")) {
+        g_has_ahb = true;
+        g_foreign_ext = want("VK_EXT_queue_family_foreign");
+    }
     if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
@@ -943,11 +956,27 @@ struct Submission {
     std::vector<Place> read_at;
     std::vector<u64> read_size;
     u32 serial = 0;
+    u32 barrier_count = 0;
+    bool has_present = false;
+    bool zc_present = false;
+    u16 zc_slot = 0;
+    u32 zc_w = 0, zc_h = 0, zc_gen = 0;
 };
 std::mutex g_mu;
 std::condition_variable g_cv;
 std::deque<Submission*> g_running;
 std::vector<Submission*> g_idle;
+
+u64 g_perf_window_us = 0;
+u64 g_perf_fence_us = 0;
+u64 g_perf_sync_us = 0;
+u32 g_perf_submits = 0;
+u32 g_perf_presents = 0;
+u32 g_perf_zc_presents = 0;
+u32 g_perf_barriers = 0;
+std::atomic<u32> g_perf_draw_auto_sync{0};
+
+void zc_notify_done(u16 slot, u32 w, u32 h, u32 gen, u32 serial);
 
 void sync_range(const Place& p, u64 size, bool to_gpu) {
     auto& a = g_arenas[p.arena];
@@ -979,15 +1008,39 @@ void completion_thread() {
             g_cv.wait(lk, [] { return !g_running.empty(); });
             s = g_running.front();
         }
+        const u64 t0 = now_us();
         VkResult r = vkWaitForFences(g_dev, 1, &s->fence, VK_TRUE, ~0ull);
         if (r != VK_SUCCESS) die("the GPU has stopped", r);
+        const u64 t1 = now_us();
         s->after.sync();
         for (size_t i = 0; i < s->read_at.size(); ++i) sync_range(s->read_at[i], s->read_size[i], false);
         for (auto& q : s->queries) finish_query(q);
+        const u64 t2 = now_us();
+        if (s->zc_present) zc_notify_done(s->zc_slot, s->zc_w, s->zc_h, s->zc_gen, s->serial);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         g_header->completed = s->serial;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (g_header->waiting) wake(&g_header->completed);
+        if (!g_perf_window_us) g_perf_window_us = t0;
+        g_perf_fence_us += (t1 - t0);
+        g_perf_sync_us += (t2 - t1);
+        g_perf_submits += 1;
+        g_perf_barriers += s->barrier_count;
+        if (s->has_present) g_perf_presents += 1;
+        if (s->zc_present) g_perf_zc_presents += 1;
+        if (g_perf_presents >= 120) {
+            const u64 elapsed = std::max<u64>(1, t2 - g_perf_window_us);
+            const double fps = double(g_perf_presents) * 1e6 / double(elapsed);
+            const double avg_fence = double(g_perf_fence_us) / (1000.0 * std::max(1u, g_perf_submits));
+            const double avg_sync = double(g_perf_sync_us) / (1000.0 * std::max(1u, g_perf_submits));
+            log("[gpu] perf: %u presents in %llu ms (%.1f fps), avg fence=%.2f ms, sync=%.2f ms, submits=%u, barriers=%u, draw_auto_sync=%u, zc=%u/%u",
+                g_perf_presents, static_cast<unsigned long long>(elapsed / 1000), fps, avg_fence, avg_sync,
+                g_perf_submits, g_perf_barriers, g_perf_draw_auto_sync.exchange(0, std::memory_order_relaxed),
+                g_perf_zc_presents, g_perf_presents);
+            g_perf_window_us = t2;
+            g_perf_fence_us = g_perf_sync_us = 0;
+            g_perf_submits = g_perf_presents = g_perf_zc_presents = g_perf_barriers = 0;
+        }
         std::lock_guard lk(g_mu);
         g_running.pop_front();
         g_idle.push_back(s);
@@ -1032,6 +1085,11 @@ void start_submission() {
         s->queries.clear();
         s->read_at.clear();
         s->read_size.clear();
+        s->barrier_count = 0;
+        s->has_present = false;
+        s->zc_present = false;
+        s->zc_slot = 0;
+        s->zc_w = s->zc_h = s->zc_gen = 0;
         vkResetFences(g_dev, 1, &s->fence);
         vkResetCommandPool(g_dev, s->pool, 0);
         for (auto p : s->pools) vkResetDescriptorPool(g_dev, p, 0);
@@ -1064,14 +1122,36 @@ VkDescriptorSet take_set(VkDescriptorSetLayout layout) {
 
 // ---- barriers ----
 
-void barrier() {  // everything before is seen by everything after
-    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
 bool g_dirty = false;  // something was written since the last barrier
-void before_use() {
-    if (g_dirty) barrier();
+VkPipelineStageFlags g_dirty_stages = 0;
+VkAccessFlags g_dirty_access = 0;
+
+inline void mark_dirty(VkPipelineStageFlags stages, VkAccessFlags access) {
+    g_dirty = true;
+    g_dirty_stages |= stages;
+    g_dirty_access |= access;
+}
+
+inline void clear_dirty() {
     g_dirty = false;
+    g_dirty_stages = 0;
+    g_dirty_access = 0;
+}
+
+void barrier_stages(VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                    VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, src_access, dst_access};
+    vkCmdPipelineBarrier(g_cmd, src_stage, dst_stage, 0, 1, &b, 0, nullptr, 0, nullptr);
+    if (g_now) g_now->barrier_count += 1;
+}
+
+void before_use(VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VkAccessFlags dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) {
+    if (!g_dirty) return;
+    const VkPipelineStageFlags src = g_dirty_stages ? g_dirty_stages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkAccessFlags access = g_dirty_access ? g_dirty_access : VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier_stages(src, access, dst_stage, dst_access);
+    clear_dirty();
 }
 
 // ---- pipelines ----
@@ -1566,7 +1646,15 @@ void end_rendering() {
     if (g_old) vkCmdEndRenderPass(g_cmd);
     else vkCmdEndRendering(g_cmd);
     g_rec.rendering = false;
-    g_dirty = true;
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    VkAccessFlags access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    if (g_ctx && g_ctx->targets.uav_count) {
+        stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        access |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    mark_dirty(stages, access);
 }
 
 VkClearValue clear_value(const ClearCmd& c, const View& v) {
@@ -1582,7 +1670,12 @@ VkClearValue clear_value(const ClearCmd& c, const View& v) {
 }
 
 void render_to(const std::shared_ptr<View>* color, u32 n, const std::shared_ptr<View>& depth, VkExtent2D none) {
-    before_use();
+    before_use(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+               VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+               VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     VkRenderingAttachmentInfo a[8], d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, s;
     u32 w = ~0u, h = ~0u, layers = ~0u;
     auto attach = [&](VkRenderingAttachmentInfo& i, const std::shared_ptr<View>& v, u32 aspect) {
@@ -1665,10 +1758,11 @@ void flush_clears() {
     }
 }
 // Before anything that is not drawing.
-void outside() {
+void outside(VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+             VkAccessFlags dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) {
     flush_clears();
     end_rendering();
-    before_use();
+    before_use(dst_stage, dst_access);
 }
 
 VkSampleCountFlagBits samples_of(u32 n) { return VkSampleCountFlagBits(n ? n : 1); }
@@ -1861,7 +1955,7 @@ void make_nothing() {
             }
         }
     }
-    g_dirty = true;
+    mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
 // Binds the set of one stage for shader variant v. Returns whether anything was written.
@@ -2262,7 +2356,8 @@ void after_draw() {
         for (; n < 4 && g_buffers.get(g_ctx->streams.buffer[n]); ++n) c[n] = g_arenas[g_ctx->streams.counter[n].arena].buffer, co[n] = g_ctx->streams.counter[n].offset;
         p_end_xfb(g_cmd, 0, n, c, co);
         end_rendering();  // the next draw may go on where this one stopped
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                   VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT);
     }
 }
 
@@ -2301,13 +2396,16 @@ bool step_instances(u32 first, u32 count) {
             if (from < q->size) r.push_back({q->at.offset + from, u64(first + i) * v.stride, std::min<u64>(v.stride, q->size - from)});
         }
         if (r.empty()) continue;
-        if (!any) outside();
+        if (!any) outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         any = true;
         VkBuffer b = scratch(u64(first + count) * v.stride, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT).first;
         vkCmdCopyBuffer(g_cmd, g_arenas[q->at.arena].buffer, b, u32(r.size()), r.data());
         g_stepped[at].buffer = b;
     }
-    if (any) g_dirty = g_rec.vertices = true;
+    if (any) {
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        g_rec.vertices = true;
+    }
     return any;
 }
 
@@ -2343,7 +2441,8 @@ bool before_dispatch() {
     if (!v) return false;
     auto& p = compute_pipeline(v);
     if (!p.pipeline) return false;
-    outside();
+    outside(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
     s.bound = false;
     bind_stage(s, v, p.layout, 0, VK_PIPELINE_BIND_POINT_COMPUTE, g_ctx->compute.uav, g_ctx->compute.start, g_ctx->compute.count);
@@ -2365,10 +2464,15 @@ void flush(u32 serial) {
     flush_clears();
     end_rendering();
     split_queries();
-    barrier();
-    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
-    g_dirty = false;
+    const bool need_host = !g_now->read_at.empty() || !g_now->queries.empty();
+    if (g_dirty || need_host) {
+        const VkPipelineStageFlags src = g_dirty_stages ? g_dirty_stages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const VkAccessFlags src_access = g_dirty_access ? g_dirty_access : VK_ACCESS_MEMORY_WRITE_BIT;
+        const VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | (need_host ? VK_PIPELINE_STAGE_HOST_BIT : 0);
+        const VkAccessFlags dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | (need_host ? VK_ACCESS_HOST_READ_BIT : 0);
+        barrier_stages(src, src_access, dst, dst_access);
+        clear_dirty();
+    }
     VK(vkEndCommandBuffer(g_cmd));
     g_now->serial = serial;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -2510,29 +2614,34 @@ void create_image(const ImageCmd& c) {
     for (VkImage x : {im->image, im->other})
         if (x) VK(vkBindImageMemory(g_dev, x, g_blocks[im->memory.block].memory, im->memory.offset));
     end_rendering();
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                           VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->image, {im->aspects(), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    const bool will_clear = im->format.block == 1 || im->format.decode;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+                           VkAccessFlags(will_clear ? VK_ACCESS_TRANSFER_WRITE_BIT : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)),
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                           im->image, {im->aspects(), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    const VkPipelineStageFlags init_dst = will_clear ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     for (VkImage x : {im->image, im->other})
-        if (b.image = x; x) vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        if (b.image = x; x) {
+            vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, init_dst, 0, 0, nullptr, 0, nullptr, 1, &b);
+            if (g_now) g_now->barrier_count += 1;
+        }
     // Windows hands out memory that is zero, and programs count on it. Here it can be what an image before left, or, with the
     // compression of Mali, what is no picture at all. Blocks cannot be cleared.
-    if (im->format.block == 1 || im->format.decode) {
-        barrier();
+    if (will_clear) {
         const VkImageSubresourceRange all{im->aspects(), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         VkClearColorValue none{};
         if (lacks("zero")) none = {{1, 0, 1, 1}};
         const VkClearDepthStencilValue near{};
         if (im->aspects() & VK_IMAGE_ASPECT_COLOR_BIT) vkCmdClearColorImage(g_cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, &none, 1, &all);
         else vkCmdClearDepthStencilImage(g_cmd, im->image, VK_IMAGE_LAYOUT_GENERAL, &near, 1, &all);
-        barrier();
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     g_images[c.id] = im;
 }
 
 void generate_mips(const View& v) {
     if (!v.image) return;
-    outside();
+    outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     auto& im = *v.image;
     u32 layers = std::max(1u, v.is.count), first = im.is.dimension == 3 ? 0 : v.is.first;
     if (im.is.dimension == 3) layers = 1;
@@ -2543,8 +2652,11 @@ void generate_mips(const View& v) {
         b.srcOffsets[1] = {int(im.width(m - 1)), int(im.height(m - 1)), int(im.depth(m - 1))};
         b.dstOffsets[1] = {int(im.width(m)), int(im.height(m)), int(im.depth(m))};
         vkCmdBlitImage(g_cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, im.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
-        barrier();
+        if (m + 1 < v.is.mip + v.is.mips)
+            barrier_stages(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     }
+    mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
 void drop_image(const std::shared_ptr<Image>& im) {
@@ -2570,32 +2682,380 @@ static Image* resolve_target(const Image& im) {
     return g_resolve_image.get();
 }
 
+// ---- zero-copy AHardwareBuffer presentation ----
+
+constexpr u32 kZcSlots = 3;
+struct ZcSlot {
+    AHardwareBuffer* ahb = nullptr;
+    VkImage image = {};
+    VkDeviceMemory memory = {};
+    bool busy = false;
+};
+std::mutex g_zc_mu;
+int g_zc_fd = -1;
+bool g_zc_disabled = false;
+bool g_zc_paused = false;
+bool g_zc_have_carry = false;
+u8 g_zc_carry = 0;
+u32 g_zc_gen = 0;
+u32 g_zc_w = 0, g_zc_h = 0, g_zc_next = 0;
+VkFormat g_zc_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+ZcSlot g_zc[kZcSlots];
+
+bool zc_send_all(const void* data, size_t len) {
+    const u8* p = static_cast<const u8*>(data);
+    while (len) {
+        ssize_t n = send(g_zc_fd, p, len, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += n;
+        len -= size_t(n);
+    }
+    return true;
+}
+
+void zc_disable(const char* why) {
+    std::lock_guard lk(g_zc_mu);
+    if (!g_zc_disabled) log("[gpu] zc disabled: %s", why);
+    g_zc_disabled = true;
+    if (g_zc_fd >= 0) close(g_zc_fd), g_zc_fd = -1;
+    if (g_header) {
+        g_header->zc_active = 0;
+        g_header->zc_width = 0;
+        g_header->zc_height = 0;
+    }
+}
+
+void zc_destroy_slots(bool send_clear) {
+    bool any = false;
+    for (auto& s : g_zc) any |= (s.ahb || s.image || s.memory);
+    if (!any) return;
+    flush_and_wait();
+    if (send_clear) {
+        std::lock_guard lk(g_zc_mu);
+        if (g_zc_fd >= 0 && !g_zc_disabled) {
+            ZcMsg m{ZcMsg::kMagic, 'C', 0, 0, 0, g_zc_gen};
+            if (!zc_send_all(&m, sizeof m)) {
+                close(g_zc_fd), g_zc_fd = -1;
+                g_zc_disabled = true;
+            }
+        }
+    }
+    for (auto& s : g_zc) {
+        if (s.image) vkDestroyImage(g_dev, s.image, nullptr);
+        if (s.memory) vkFreeMemory(g_dev, s.memory, nullptr);
+        if (s.ahb) AHardwareBuffer_release(s.ahb);
+        s = {};
+    }
+    g_zc_w = g_zc_h = 0;
+    g_header->zc_active = 0;
+    g_header->zc_width = 0;
+    g_header->zc_height = 0;
+}
+
+bool zc_connect() {
+    if (g_zc_fd >= 0) return true;
+    if (g_zc_disabled || g_probe) return false;
+    if (!env_bool_override("POCKETNT_ZC", true)) {
+        zc_disable("POCKETNT_ZC=0");
+        return false;
+    }
+    if (!g_has_ahb || !p_android) {
+        zc_disable("no VK_ANDROID_external_memory_android_hardware_buffer");
+        return false;
+    }
+    const char* name = getenv("POCKETNT_ZC_SOCKET");
+    if (!name || !*name) {
+        zc_disable("no POCKETNT_ZC_SOCKET");
+        return false;
+    }
+    const size_t nlen = strlen(name);
+    if (nlen + 2 > sizeof(sockaddr_un::sun_path)) {
+        zc_disable("socket name too long");
+        return false;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        zc_disable("socket() failed");
+        return false;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name, nlen);
+    const socklen_t alen = socklen_t(offsetof(sockaddr_un, sun_path) + 1 + nlen);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), alen) != 0) {
+        close(fd);
+        zc_disable("connect() failed");
+        return false;
+    }
+    std::lock_guard lk(g_zc_mu);
+    g_zc_fd = fd;
+    g_zc_paused = false;
+    g_zc_have_carry = false;
+    log("[gpu] zc connected (%s)", name);
+    return true;
+}
+
+void zc_poll_acks() {
+    if (g_zc_fd < 0 || g_zc_disabled) return;
+    u8 buf[64];
+    for (;;) {
+        ssize_t n = recv(g_zc_fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (n > 0) {
+            ssize_t i = 0;
+            while (i < n) {
+                u8 kind, arg;
+                if (g_zc_have_carry) {
+                    kind = g_zc_carry;
+                    arg = buf[i++];
+                    g_zc_have_carry = false;
+                } else if (i + 1 < n) {
+                    kind = buf[i++];
+                    arg = buf[i++];
+                } else {
+                    g_zc_carry = buf[i++];
+                    g_zc_have_carry = true;
+                    break;
+                }
+                if (kind == 'R' && arg < kZcSlots) g_zc[arg].busy = false;
+                else if (kind == 'M') g_zc_paused = (arg == 0);
+            }
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n < 0 && errno == EINTR) continue;
+        zc_disable("android closed zc socket");
+        break;
+    }
+}
+
+bool zc_ensure_slots(u32 w, u32 h) {
+    if (g_zc_w == w && g_zc_h == h && g_zc[0].image) return true;
+    zc_destroy_slots(true);
+    ++g_zc_gen;
+    const u32 try_fmts[] = {AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM};
+    const char* chosen_name = nullptr;
+    for (u32 ahb_fmt : try_fmts) {
+        bool ok = true;
+        for (u32 i = 0; i < kZcSlots; ++i) {
+            AHardwareBuffer_Desc desc{};
+            desc.width = w;
+            desc.height = h;
+            desc.layers = 1;
+            desc.format = ahb_fmt;
+            desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+            AHardwareBuffer* ahb = nullptr;
+            if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
+                ok = false;
+                break;
+            }
+            VkAndroidHardwareBufferPropertiesANDROID ap{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+            if (p_android(g_dev, ahb, &ap) != VK_SUCCESS || !ap.allocationSize) {
+                AHardwareBuffer_release(ahb);
+                ok = false;
+                break;
+            }
+            VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+            VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
+            ic.imageType = VK_IMAGE_TYPE_2D;
+            ic.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ic.extent = {w, h, 1};
+            ic.mipLevels = 1;
+            ic.arrayLayers = 1;
+            ic.samples = VK_SAMPLE_COUNT_1_BIT;
+            ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ic.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ic.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = {};
+            if (vkCreateImage(g_dev, &ic, nullptr, &img) != VK_SUCCESS) {
+                AHardwareBuffer_release(ahb);
+                ok = false;
+                break;
+            }
+            u32 mem_type = find_memory(ap.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mem_type == ~0u) mem_type = find_memory(ap.memoryTypeBits, 0);
+            if (mem_type == ~0u) {
+                vkDestroyImage(g_dev, img, nullptr);
+                AHardwareBuffer_release(ahb);
+                ok = false;
+                break;
+            }
+            VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, img, VK_NULL_HANDLE};
+            VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &ded, ahb};
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ap.allocationSize, mem_type};
+            VkDeviceMemory mem = {};
+            if (vkAllocateMemory(g_dev, &ma, nullptr, &mem) != VK_SUCCESS ||
+                vkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) {
+                if (mem) vkFreeMemory(g_dev, mem, nullptr);
+                vkDestroyImage(g_dev, img, nullptr);
+                AHardwareBuffer_release(ahb);
+                ok = false;
+                break;
+            }
+            g_zc[i] = {ahb, img, mem, false};
+        }
+        if (ok) {
+            chosen_name = ahb_fmt == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM ? "RGBX8888" : "RGBA8888";
+            break;
+        }
+        for (auto& s : g_zc) {
+            if (s.image) vkDestroyImage(g_dev, s.image, nullptr);
+            if (s.memory) vkFreeMemory(g_dev, s.memory, nullptr);
+            if (s.ahb) AHardwareBuffer_release(s.ahb);
+            s = {};
+        }
+    }
+    if (!chosen_name) {
+        zc_disable("AHardwareBuffer Vulkan image import unsupported");
+        return false;
+    }
+    {
+        std::lock_guard lk(g_zc_mu);
+        if (g_zc_fd < 0 || g_zc_disabled) {
+            return false;
+        }
+        for (u32 i = 0; i < kZcSlots; ++i) {
+            ZcMsg m{ZcMsg::kMagic, 'A', u16(i), w, h, g_zc_gen};
+            if (!zc_send_all(&m, sizeof m) || AHardwareBuffer_sendHandleToUnixSocket(g_zc[i].ahb, g_zc_fd) != 0) {
+                close(g_zc_fd), g_zc_fd = -1;
+                g_zc_disabled = true;
+                return false;
+            }
+        }
+    }
+    g_zc_w = w;
+    g_zc_h = h;
+    g_zc_next = 0;
+    g_zc_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    g_header->zc_width = w;
+    g_header->zc_height = h;
+    log("[gpu] zc ready: %ux%u %s (%u slots, foreign=%d)", w, h, chosen_name, kZcSlots, g_foreign_ext ? 1 : 0);
+    return true;
+}
+
+void zc_notify_done(u16 slot, u32 w, u32 h, u32 gen, u32 serial) {
+    bool sent = false;
+    {
+        std::lock_guard lk(g_zc_mu);
+        if (g_zc_fd >= 0 && !g_zc_disabled && gen == g_zc_gen) {
+            ZcMsg m{ZcMsg::kMagic, 'P', slot, w, h, gen};
+            if (zc_send_all(&m, sizeof m)) sent = true;
+            else {
+                close(g_zc_fd), g_zc_fd = -1;
+                g_zc_disabled = true;
+            }
+        }
+    }
+    if (sent && g_header) {
+        g_header->zc_done_serial = serial;
+        __atomic_fetch_add(&g_header->zc_frames, 1, __ATOMIC_RELEASE);
+    }
+}
+
+bool zc_try_present(const Image& src, u32 src_layer, u32 width, u32 height, bool msaa) {
+    if (g_zc_disabled || g_probe) return false;
+    const u32 f = src.is.format;
+    const bool ok_fmt = (f >= 27 && f <= 29) || (f >= 87 && f <= 88) || (f >= 90 && f <= 93);
+    if (!ok_fmt) return false;
+    if (!zc_connect()) return false;
+    zc_poll_acks();
+    if (g_zc_disabled || g_zc_paused) {
+        g_header->zc_active = 0;
+        return false;
+    }
+    if (!zc_ensure_slots(width, height)) {
+        zc_destroy_slots(false);
+        return false;
+    }
+    u32 slot = kZcSlots;
+    for (u32 k = 0; k < kZcSlots; ++k) {
+        const u32 idx = (g_zc_next + k) % kZcSlots;
+        if (!g_zc[idx].busy) {
+            slot = idx;
+            break;
+        }
+    }
+    if (slot == kZcSlots) return false;  // all slots in flight on Android; fall back without stalling
+    ZcSlot& dst = g_zc[slot];
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                dst.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+    g_now->barrier_count += 1;
+    if (src.vk() == g_zc_vk_fmt) {
+        VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, 0, src_layer, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {width, height, 1}};
+        vkCmdCopyImage(g_cmd, src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    } else {
+        VkImageBlit bl{};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, src_layer, 1};
+        bl.srcOffsets[1] = {int(width), int(height), 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.dstOffsets[1] = {int(width), int(height), 1};
+        vkCmdBlitImage(g_cmd, src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+    }
+    VkImageMemoryBarrier to_ext{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                g_foreign_ext ? 0u : VK_QUEUE_FAMILY_IGNORED,
+                                g_foreign_ext ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
+                                dst.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_ext);
+    g_now->barrier_count += 1;
+    if (msaa)
+        barrier_stages(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    dst.busy = true;
+    g_zc_next = (slot + 1) % kZcSlots;
+    g_now->zc_present = true;
+    g_now->zc_slot = u16(slot);
+    g_now->zc_w = width;
+    g_now->zc_h = height;
+    g_now->zc_gen = g_zc_gen;
+    g_header->zc_active = 1;
+    return true;
+}
+
 void present(const PresentCmd& c) {
     if (!c.width || !c.height) return;
     Image* im = g_images.get(c.image);
     if (!im) return;
-    outside();
-    VkImage from = im->image;
+    outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    g_now->has_present = true;
+    Image* src = im;
     const bool msaa = im->is.samples > 1;
     if (msaa) {
         Image* flat = resolve_target(*im);
         if (!flat) return;
         VkImageResolve q{{VK_IMAGE_ASPECT_COLOR_BIT, 0, c.layer, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {c.width, c.height, 1}};
-        vkCmdResolveImage(g_cmd, from, VK_IMAGE_LAYOUT_GENERAL, flat->image, VK_IMAGE_LAYOUT_GENERAL, 1, &q);
-        barrier();
-        from = flat->image;
+        vkCmdResolveImage(g_cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, flat->image, VK_IMAGE_LAYOUT_GENERAL, 1, &q);
+        barrier_stages(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        src = flat;
     }
+    const u32 src_layer = msaa ? 0 : c.layer;
+    if (__atomic_load_n(&g_header->zc_want, __ATOMIC_ACQUIRE) && zc_try_present(*src, src_layer, c.width, c.height, msaa))
+        return;
+    if (!__atomic_load_n(&g_header->zc_want, __ATOMIC_ACQUIRE)) g_header->zc_active = 0;
     VkBufferImageCopy r{};
     r.bufferOffset = c.to.offset;
     r.bufferRowLength = c.pitch / im->format.bytes;
-    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, msaa ? 0 : c.layer, 1};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, src_layer, 1};
     r.imageExtent = {c.width, c.height, 1};
     u64 bytes = u64(c.pitch) * c.height;
     track(c.to, u64(c.pitch) * (c.height - 1) + u64(c.width) * im->format.bytes, true);
     sync_range(c.to, bytes, true);
-    vkCmdCopyImageToBuffer(g_cmd, from, VK_IMAGE_LAYOUT_GENERAL, g_arenas[c.to.arena].buffer, 1, &r);
-    if (msaa) barrier();  // ensure copy completes before the next present reuses g_resolve_image
-    g_dirty = true;
+    vkCmdCopyImageToBuffer(g_cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, g_arenas[c.to.arena].buffer, 1, &r);
+    if (msaa)
+        barrier_stages(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     g_now->read_at.push_back(c.to);
     g_now->read_size.push_back(bytes);
 }
@@ -2603,8 +3063,8 @@ void present(const PresentCmd& c) {
 void clear_uav(const ClearCmd& c) {
     View* v = g_views.get(c.view);
     if (!v) return;
-    outside();
-    g_dirty = true;
+    outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     Format f = format_of(v->is.format);
     if (v->image) {
         VkClearColorValue x;
@@ -2805,9 +3265,9 @@ void run(const Command* c) {
         Image* im = g_images.get(k.image);
         if (!im) break;
         bool up = c->op == Op::ImageUpload;
-        outside();
+        outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         if (im->format.decode) {
-            if (up) upload_decoded(k, *im), g_dirty = true;
+            if (up) upload_decoded(k, *im), mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             else log("[gpu] reading back format %u is not implemented", im->is.format);
             break;
         }
@@ -2833,14 +3293,14 @@ void run(const Command* c) {
             g_now->read_at.push_back(k.at);
             g_now->read_size.push_back(bytes);
         }
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         break;
     }
     case Op::CopyBuffer: {
         auto& k = as<CopyBufferCmd>(c);
         Buffer *to = g_buffers.get(k.to), *from = g_buffers.get(k.from);
         if (!to || !k.bytes) break;
-        outside();
+        outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         Place src = from ? Place{from->at.arena, from->at.offset + k.from_offset} : k.place, dst{to->at.arena, to->at.offset + k.to_offset};
         track(src, k.bytes);
         track(dst, k.bytes, true);
@@ -2849,27 +3309,27 @@ void run(const Command* c) {
         VkBufferCopy r{src.offset, dst.offset, k.bytes};
         vkCmdCopyBuffer(g_cmd, g_arenas[src.arena].buffer, g_arenas[dst.arena].buffer, 1, &r);
         if (g_arenas[dst.arena].cached) g_now->read_at.push_back(dst), g_now->read_size.push_back(k.bytes);
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         break;
     }
     case Op::CopyImage: {
         auto& k = as<CopyImageCmd>(c);
         Image *to = g_images.get(k.to), *from = g_images.get(k.from);
         if (!to || !from) break;
-        outside();
+        outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         VkImageCopy r{{from->aspects(), k.from_mip, k.from_layer, 1}, {int(k.fx), int(k.fy), int(k.fz)}, {to->aspects(), k.to_mip, k.to_layer, 1}, {int(k.x), int(k.y), int(k.z)}, {k.w, k.h, k.d}};
         vkCmdCopyImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         break;
     }
     case Op::Resolve: {
         auto& k = as<CopyImageCmd>(c);
         Image *to = g_images.get(k.to), *from = g_images.get(k.from);
         if (!to || !from) break;
-        outside();
+        outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         VkImageResolve r{{VK_IMAGE_ASPECT_COLOR_BIT, k.from_mip, k.from_layer, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, k.to_mip, k.to_layer, 1}, {}, {to->width(k.to_mip), to->height(k.to_mip), 1}};
         vkCmdResolveImage(g_cmd, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         break;
     }
     case Op::GenerateMips:
@@ -2933,16 +3393,16 @@ void run(const Command* c) {
         if (!same) end_rendering();
         if (k.uav_count || x.targets.uav_count) {
             end_rendering();
-            g_dirty = true;
+            mark_dirty(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             for (int i = 0; i < 5; ++i) x.stage[i].dirty = true;
         }
         x.targets = k;
         for (u32 i = 0; i < k.uav_count; ++i)
             if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u) {
                 track(v->is.counter, 4, true);
-                outside();
+                outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 vkCmdUpdateBuffer(g_cmd, g_arenas[v->is.counter.arena].buffer, v->is.counter.offset, 4, &k.counts[i]);
-                g_dirty = true;
+                mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             }
         g_rec.pipeline_dirty = g_rec.state = true;
         break;
@@ -2954,9 +3414,9 @@ void run(const Command* c) {
         for (u32 i = 0; i < k.count; ++i)
             if (View* v = g_views.get(k.uav[i]); v && v->is.counter.arena && k.counts[i] != ~0u) {
                 track(v->is.counter, 4, true);
-                outside();
+                outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 vkCmdUpdateBuffer(g_cmd, g_arenas[v->is.counter.arena].buffer, v->is.counter.offset, 4, &k.counts[i]);
-                g_dirty = true;
+                mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             }
         break;
     }
@@ -2976,10 +3436,10 @@ void run(const Command* c) {
         x.streams = k;
         for (u32 i = 0; i < 4; ++i)
             if (k.buffer[i] && k.offset[i] != ~0u) {
-                outside();
+                outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 track(k.counter[i], 4, true);
                 vkCmdUpdateBuffer(g_cmd, g_arenas[k.counter[i].arena].buffer, k.counter[i].offset, 4, &k.offset[i]);
-                g_dirty = true;
+                mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             }
         break;
     }
@@ -3062,6 +3522,7 @@ void run(const Command* c) {
         end_rendering();
         if (!p_draw_xfb) {  // Mali: the processor reads how much was written, once it is
             if (!k.counter.arena) break;
+            g_perf_draw_auto_sync.fetch_add(1, std::memory_order_relaxed);
             flush_and_wait();
             sync_range(k.counter, 4, false);
             u32 end;
@@ -3076,25 +3537,31 @@ void run(const Command* c) {
     }
     case Op::Dispatch: {
         auto& k = as<DispatchCmd>(c);
-        if (before_dispatch()) vkCmdDispatch(g_cmd, k.x, k.y, k.z), g_dirty = true;
+        if (before_dispatch()) {
+            vkCmdDispatch(g_cmd, k.x, k.y, k.z);
+            mark_dirty(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        }
         break;
     }
     case Op::DispatchIndirect: {
         auto& k = as<IndirectCmd>(c);
         Buffer* b = use_buffer(k.buffer);
-        if (b && before_dispatch()) vkCmdDispatchIndirect(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + k.offset), g_dirty = true;
+        if (b && before_dispatch()) {
+            vkCmdDispatchIndirect(g_cmd, g_arenas[b->at.arena].buffer, b->at.offset + k.offset);
+            mark_dirty(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        }
         break;
     }
     case Op::CopyCount: {
         auto& k = as<CopyCountCmd>(c);
         Buffer* b = g_buffers.get(k.to);
         if (!b || !k.counter.arena) break;
-        outside();
+        outside(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         track(k.counter, 4);
         track({b->at.arena, b->at.offset + k.offset}, 4, true);
         VkBufferCopy r{k.counter.offset, b->at.offset + k.offset, 4};
         vkCmdCopyBuffer(g_cmd, g_arenas[k.counter.arena].buffer, g_arenas[b->at.arena].buffer, 1, &r);
-        g_dirty = true;
+        mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         break;
     }
 

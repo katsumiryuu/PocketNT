@@ -572,6 +572,10 @@ struct Display {
     std::atomic<u32> ending{0};    // the session: 1 shut down, 2 restart
     std::atomic<u32> battery{0};  // percentage, then present, online, charging, discharging in bits 8..11
     DisplayRequest requests[32];
+    std::atomic<u32> zc_pid{0};    // fullscreen process presenting zero-copy-eligible frames
+    std::atomic<u32> zc_shown{0};  // 1 when host compositor permits zero-copy display (no overlays)
+    std::atomic<u32> zc_w{0};      // zero-copy frame dimensions
+    std::atomic<u32> zc_h{0};
     std::atomic<u32> said{0};      // `message` is for the display
     char message[4096];
 };

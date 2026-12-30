@@ -45,6 +45,7 @@ final class PanelView extends View {
     private Link link;
     private Runnable touched = () -> { };
     private final Paint paint = new Paint();
+    private final Paint zcPaint = new Paint();
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint padPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean smoothWhenZoomed = true;
@@ -59,6 +60,11 @@ final class PanelView extends View {
     private final RectF dst = new RectF();
     private final int slop;
     private volatile Bitmap shown;
+    private final Object zcLock = new Object();
+    private volatile boolean zcActive;
+    private volatile Bitmap zcFrame;
+    private ZeroCopy zcOwner;
+    private int zcSlot = -1, zcGen;
     private final Rect caret = new Rect(), caretWindow = new Rect();
     private String composing = "";
     private String typed;  // how much of it Windows has already, null where it is drawn here
@@ -67,6 +73,7 @@ final class PanelView extends View {
 
     PanelView(Context ctx) {
         super(ctx);
+        zcPaint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC));
         fling = new OverScroller(ctx);
         slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
         mouseMode = ctx.getSharedPreferences("app", Context.MODE_PRIVATE).getBoolean("mouse mode", false);
@@ -156,6 +163,58 @@ final class PanelView extends View {
         if (!externalTouchpad) postInvalidateOnAnimation();
     }
 
+    void setZcMode(boolean on) {
+        ZeroCopy oldOwner = null;
+        int oldSlot = -1, oldGen = 0;
+        synchronized (zcLock) {
+            zcActive = on;
+            if (!on) {
+                oldOwner = zcOwner;
+                oldSlot = zcSlot;
+                oldGen = zcGen;
+                zcOwner = null;
+                zcSlot = -1;
+                zcFrame = null;
+            }
+        }
+        if (oldOwner != null && oldSlot >= 0) oldOwner.releaseAsync(oldSlot, oldGen);
+        if (!externalTouchpad) postInvalidateOnAnimation();
+    }
+
+    void showZc(ZeroCopy owner, int slot, int gen, Bitmap b) {
+        ZeroCopy oldOwner = null;
+        int oldSlot = -1, oldGen = 0;
+        boolean dropNew = false;
+        synchronized (zcLock) {
+            if (!zcActive || externalTouchpad) {
+                dropNew = true;
+            } else {
+                oldOwner = zcOwner;
+                oldSlot = zcSlot;
+                oldGen = zcGen;
+                zcOwner = owner;
+                zcSlot = slot;
+                zcGen = gen;
+                zcFrame = b;
+            }
+        }
+        if (dropNew) {
+            owner.releaseImmediate(slot, gen);
+            return;
+        }
+        if (oldOwner != null && oldSlot >= 0 && (oldOwner != owner || oldSlot != slot || oldGen != gen))
+            oldOwner.releaseAsync(oldSlot, oldGen);
+        postInvalidateOnAnimation();
+    }
+
+    private Bitmap activeFrame() {
+        if (zcActive) {
+            Bitmap z = zcFrame;
+            if (z != null) return z;
+        }
+        return shown;
+    }
+
     void setCaret(Rect r, Rect window) {
         caret.set(r);
         caretWindow.set(window);
@@ -235,10 +294,16 @@ final class PanelView extends View {
             pointerSeen.at(-1e6f, -1e6f);
             return;
         }
-        Bitmap b = shown;
+        Bitmap zc = zcActive ? zcFrame : null;
+        Bitmap b = zc != null ? zc : shown;
         if (b == null || getWidth() <= 0 || getHeight() <= 0) return;
         float scale = updateDst();
-        Link.draw(canvas, b, dst, paint);
+        if (zc != null) {
+            zcPaint.setFilterBitmap(paint.isFilterBitmap());
+            canvas.drawBitmap(zc, null, dst, zcPaint);
+        } else {
+            Link.draw(canvas, b, dst, paint);
+        }
         if (!composing.isEmpty() && typed == null) drawComposing(canvas, scale);
         if (ownPointer() && (!pointerHidden || hasPointerCapture())) drawCursor(canvas);
         tellPointer();
@@ -290,7 +355,7 @@ final class PanelView extends View {
 
     /** Fits the frame into the view, with zoom and pan; the same rectangle maps touches to the desktop. */
     private float updateDst() {
-        Bitmap b = shown;
+        Bitmap b = activeFrame();
         int bw = b != null ? b.getWidth() : externalDesktopW;
         int bh = b != null ? b.getHeight() : externalDesktopH;
         if (bw <= 0 || bh <= 0 || getWidth() <= 0 || getHeight() <= 0) return 0;
