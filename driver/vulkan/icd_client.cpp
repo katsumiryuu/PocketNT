@@ -3,6 +3,8 @@
 
 #include <cstring>
 #include <utility>
+#include <chrono>
+#include <thread>
 
 namespace pntvk {
 
@@ -636,7 +638,17 @@ bool IcdClient::acquire_next_image(const AcquireNextImageReq& req, u32& out_inde
 
 bool IcdClient::queue_present(const QueuePresentReq& req) {
     if (!req.device || !req.swapchain) return false;
-    return query(Op::QueuePresent, &req, sizeof(req), nullptr, 0, nullptr);
+    if (!query(Op::BeginPresent, &req, sizeof(req), nullptr, 0)) return false;
+    // A pending GPU wait may depend on a different guest thread's host signal.
+    // Only the zero-byte success reply asks win32k to display the finished frame.
+    for (;;) {
+        wire::Result status{};
+        u32 n = 0;
+        if (!query(Op::QueuePresent, &req, sizeof(req), &status, sizeof(status), &n)) return false;
+        if (!n) return true;
+        if (n != sizeof(status) || status.result != 1) return false; // VK_NOT_READY
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 bool IcdClient::create_pipeline_layout(const CreatePipelineLayoutReq& req, u64& out_handle) {

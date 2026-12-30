@@ -2245,7 +2245,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto sw = swapchains.get(req.handle);
             if (!sw || sw->owner_device != req.device) return -1;
             swapchains.erase(req.handle);
-            vkDeviceWaitIdle(sw->device);
+            // Timeline devices already waited via an empty submit outside the IPC lock.
+            auto dev = devices.get(req.device);
+            if (!dev || !(dev->enabled & kTimeline)) vkDeviceWaitIdle(sw->device);
             destroy_swapchain_present(*sw);
             for (u64 ih : sw->image_handles) {
                 if (auto is = images.get(ih)) {
@@ -2279,10 +2281,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto dev = devices.get(req.device);
             auto sw = swapchains.get(req.swapchain);
             if (!dev || !sw || sw->owner_device != req.device || sw->image_handles.empty()) return -1;
-            if (sw->present_inflight) {
-                if (vkGetFenceStatus(sw->device, sw->present_fence) != VK_SUCCESS) return -1;
-                sw->present_inflight = false;
-            }
+            // A concurrent acquire must not consume the presenting thread's completion.
+            if (sw->present_inflight && vkGetFenceStatus(sw->device, sw->present_fence) != VK_SUCCESS) return -1;
             if (req.semaphore || req.fence) {
                 VkSemaphore sem = VK_NULL_HANDLE;
                 VkFence fen = VK_NULL_HANDLE;
@@ -2309,7 +2309,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(out.data(), &idx, sizeof(idx));
             return 0;
         }
-        case Op::QueuePresent: {
+        case Op::BeginPresent: {
             if (in_size < sizeof(QueuePresentReq)) return -1;
             QueuePresentReq req{};
             std::memcpy(&req, in, sizeof(req));
@@ -2413,12 +2413,22 @@ struct VulkanDaemon final : ControlHandler, Backend {
             si.pCommandBuffers = &sw->present_cmd;
             if (vkQueueSubmit(dev->queue, 1, &si, sw->present_fence) != VK_SUCCESS) return -1;
             sw->present_inflight = true;
-            if (vkWaitForFences(sw->device, 1, &sw->present_fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return -1;
-            sw->present_inflight = false;
             if (req.image_index < sw->image_layouts.size()) {
                 sw->image_layouts[req.image_index] = restore_layout ? old_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             }
 
+            return 0;
+        }
+        case Op::QueuePresent: {
+            QueuePresentReq req{};
+            if (in_size != sizeof(req)) return -1;
+            std::memcpy(&req, in, sizeof(req));
+            auto sw = swapchains.get(req.swapchain);
+            if (!sw || sw->owner_device != req.device || !sw->present_inflight) return -1;
+            auto status = vkGetFenceStatus(sw->device, sw->present_fence);
+            if (status == VK_NOT_READY) return reply(out, status);
+            if (status != VK_SUCCESS) return -1;
+            sw->present_inflight = false;
             if (!sw->staging_coherent) {
                 VkMappedMemoryRange range{};
                 range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;

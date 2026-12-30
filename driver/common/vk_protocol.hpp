@@ -218,6 +218,7 @@ enum class Op : u32 {
     Dependency = 99,
     Event = 100,
     QueryPool = 101,
+    BeginPresent = 102,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -970,6 +971,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::SubmitBatch:
     case Op::Dependency:
     case Op::Event:
+    case Op::BeginPresent:
     case Op::QueryPool: return 0;  // control socket only
     case Op::AllocateMemory: return sizeof(AllocateMemoryCmd);
     case Op::CreateBuffer: return sizeof(CreateBufferCmd);

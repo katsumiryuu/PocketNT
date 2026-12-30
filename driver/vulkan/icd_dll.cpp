@@ -873,7 +873,7 @@ VkResult VKAPI_CALL pnt_vkWaitForFences(VkInstance device, uint32_t fenceCount, 
         uint32_t signaled = 0;
         for (uint32_t i = 0; i < fenceCount; ++i) {
             pntvk::i32 res = VK_ERROR_DEVICE_LOST;
-            if (!c->wait_for_fence(dev->remote_handle, pFences[i], slice, res)) return VK_ERROR_DEVICE_LOST;
+            if (!c->wait_for_fence(dev->remote_handle, pFences[i], (dev->enabled & pntvk::kTimeline) ? 0 : slice, res)) return VK_ERROR_DEVICE_LOST;
             if (res == VK_SUCCESS) {
                 if (!waitAll) return VK_SUCCESS;
                 ++signaled;
@@ -885,6 +885,7 @@ VkResult VKAPI_CALL pnt_vkWaitForFences(VkInstance device, uint32_t fenceCount, 
         }
         if (signaled == fenceCount) return VK_SUCCESS;
         if (last) return VK_TIMEOUT;
+        if (dev->enabled & pntvk::kTimeline) Sleep(timeout - gone >= 1000000 ? 1 : 0);
     }
 }
 
@@ -1761,6 +1762,7 @@ void VKAPI_CALL pnt_vkDestroySwapchainKHR(VkInstance device, uint64_t swapchain,
     if (!device || !swapchain) return;
     if (pntvk::IcdClient* c = get_client()) {
         auto* dev = reinterpret_cast<DispatchableObject*>(device);
+        if ((dev->enabled & pntvk::kTimeline) && pnt_vkDeviceWaitIdle(device) != VK_SUCCESS) return;
         (void)c->destroy_swapchain(dev->remote_handle, swapchain);
     }
 }
@@ -2143,7 +2145,20 @@ VkResult VKAPI_CALL pnt_vkRunTriangleTest(VkPhysicalDevice physicalDevice, pntvk
 
 PFN_vkVoidFunction lookup_proc(const char* name);
 
-PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance, const char* pName) {
+PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance device, const char* pName) {
+    if (!device || !pName) return nullptr;
+    const auto enabled = static_cast<DispatchableObject*>(device)->enabled;
+    const auto matches = [&](const char* core, const char* suffix) {
+        const auto n = std::strlen(core);
+        return !std::strncmp(pName, core, n) && (!pName[n] || !std::strcmp(pName + n, suffix));
+    };
+    if (!(enabled & pntvk::kTimeline) && (matches("vkSignalSemaphore", "KHR") ||
+        matches("vkWaitSemaphores", "KHR") || matches("vkGetSemaphoreCounterValue", "KHR"))) return nullptr;
+    if (!(enabled & pntvk::kHostReset) && matches("vkResetQueryPool", "EXT")) return nullptr;
+    if (!(enabled & pntvk::kSync2) && (matches("vkQueueSubmit2", "KHR") ||
+        matches("vkCmdPipelineBarrier2", "KHR") || matches("vkCmdWriteTimestamp2", "KHR") ||
+        matches("vkCmdSetEvent2", "KHR") || matches("vkCmdResetEvent2", "KHR") ||
+        matches("vkCmdWaitEvents2", "KHR"))) return nullptr;
     return lookup_proc(pName);
 }
 

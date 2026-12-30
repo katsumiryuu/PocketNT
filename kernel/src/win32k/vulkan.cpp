@@ -358,7 +358,7 @@ NTSTATUS vk_query(Escape& e) {
                 if (it->second->device == dev) it = g_vk_swapchains.erase(it);
                 else ++it;
             }
-        } else if (op == Op::QueuePresent && qb->in_size >= sizeof(QueuePresentReq) && vulkan_present_enabled()) {
+        } else if (op == Op::QueuePresent && !reply.size && qb->in_size >= sizeof(QueuePresentReq) && vulkan_present_enabled()) {
             QueuePresentReq req{};
             std::memcpy(&req, send_buf.data() + sizeof(ControlHeader), sizeof(req));
             if (auto it = g_vk_swapchains.find(req.swapchain); it != g_vk_swapchains.end()) {

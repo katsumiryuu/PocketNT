@@ -39,6 +39,7 @@ int main() {
     LOAD(vkGetPhysicalDeviceProperties2KHR);
     LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD(vkCreateDevice);
+    LOAD(vkGetDeviceProcAddr);
     LOAD(vkDestroyDevice);
     LOAD(vkGetDeviceQueue);
     LOAD(vkCreateSemaphore);
@@ -106,6 +107,8 @@ int main() {
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qi};
     VkDevice dev{};
     CHECK(!vkCreateDevice(pd, &di, nullptr, &dev));
+    CHECK(!vkGetDeviceProcAddr(dev, "vkQueueSubmit2KHR") && !vkGetDeviceProcAddr(dev, "vkSignalSemaphore") &&
+          !vkGetDeviceProcAddr(dev, "vkResetQueryPoolEXT"));
     VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 3};
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     VkSemaphore pair[2]{}, binary{};
@@ -122,8 +125,14 @@ int main() {
                                 "VK_EXT_host_query_reset", "VK_KHR_vulkan_memory_model"};
     di.enabledExtensionCount = model.vulkanMemoryModel ? 4 : 3;
     di.ppEnabledExtensionNames = extensions;
+    VkPhysicalDeviceFeatures core{};
+    core.occlusionQueryPrecise = features.features.occlusionQueryPrecise;
+    core.pipelineStatisticsQuery = features.features.pipelineStatisticsQuery;
+    di.pEnabledFeatures = &core;
     di.pNext = &time;
     CHECK(!vkCreateDevice(pd, &di, nullptr, &dev));
+    CHECK(vkGetDeviceProcAddr(dev, "vkQueueSubmit2KHR") && vkGetDeviceProcAddr(dev, "vkWaitSemaphores") &&
+          vkGetDeviceProcAddr(dev, "vkResetQueryPoolEXT"));
     VkQueue queue{};
     vkGetDeviceQueue(dev, family, 0, &queue);
     CHECK(queue);
@@ -175,10 +184,16 @@ int main() {
     CHECK(!vkAllocateCommandBuffers(dev, &ai, cmds));
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkQueryPoolCreateInfo qc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2};
-    VkQueryPool ts{}, occ{};
+    VkQueryPool ts{}, occ{}, stats{};
     CHECK(!vkCreateQueryPool(dev, &qc, nullptr, &ts));
     qc.queryType = VK_QUERY_TYPE_OCCLUSION;
     CHECK(!vkCreateQueryPool(dev, &qc, nullptr, &occ));
+    if (core.pipelineStatisticsQuery) {
+        qc.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+        qc.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+                                VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+        CHECK(!vkCreateQueryPool(dev, &qc, nullptr, &stats));
+    }
     vkResetQueryPoolEXT(dev, ts, 0, 2);
     constexpr auto flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
     uint64_t data[6] = {77, 77, 77, 77, 77, 77};
@@ -222,7 +237,12 @@ int main() {
     CHECK(!vkBeginCommandBuffer(cmds[0], &begin));
     vkCmdWriteTimestamp(cmds[0], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts, 0);
     vkCmdResetQueryPool(cmds[0], occ, 0, 2);
-    vkCmdBeginQuery(cmds[0], occ, 0, 0);
+    if (stats) {
+        vkCmdResetQueryPool(cmds[0], stats, 0, 2);
+        vkCmdBeginQuery(cmds[0], stats, 0, 0);
+        vkCmdEndQuery(cmds[0], stats, 0);
+    }
+    vkCmdBeginQuery(cmds[0], occ, 0, core.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     vkCmdEndQuery(cmds[0], occ, 0);
     VkMemoryBarrier2 memory[2]{};
     for (auto& m : memory) m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -278,6 +298,12 @@ int main() {
     uint32_t occlusion[2] = {9, 0};
     CHECK(!vkGetQueryPoolResults(dev, occ, 0, 1, sizeof(occlusion), occlusion, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
     CHECK(!occlusion[0] && occlusion[1]);
+    if (stats) {
+        uint64_t counters[3] = {1, 1, 0};
+        CHECK(!vkGetQueryPoolResults(dev, stats, 0, 1, sizeof(counters), counters, 24, flags));
+        CHECK(!counters[0] && !counters[1] && counters[2]);
+        vkDestroyQueryPool(dev, stats, nullptr);
+    }
     std::puts("timestamp copy and occlusion readback: ok");
     waits[0].value = 7;
     VkSubmitInfo2 pending{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, waits};
