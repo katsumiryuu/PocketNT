@@ -527,6 +527,13 @@ void compose(const Rect& dirty) {
     if (ready()) draw_caret(frame_pixels(), g_to.w, g_to.h, dirty);
 }
 
+void swap_frame_rect(u32* px, i32 stride, const Rect& r) {
+    for (i32 y = r.top; y < r.bottom; ++y) {
+        u32* row = px + size_t(y) * stride + r.left;
+        swap_rb_row(row, row, r.width(), 0xFF000000);
+    }
+}
+
 void write_bmp(const std::string& path) {
     std::string tmp = path + ".tmp";
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -913,6 +920,7 @@ i64 now_us() {
                     g_to = {reinterpret_cast<u32*>(c->frame + kFrameHeader), c->frame_w, c->frame_h, c->view};
                     c->drawn.before(g_to.pixels, g_to.w, g_to.h, c->view, part);
                     compose(part);
+                    if (!path) swap_frame_rect(g_to.pixels, g_to.w, part);
                     if (c->drawn.after(g_to.pixels, g_to.w)) ev->notify_all();
                     own[c.get()].push_back(changed(*c, part));
                 }
@@ -951,6 +959,7 @@ i64 now_us() {
                 }
                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
                 compose(dirty);
+                if (!path) swap_frame_rect(g_to.pixels, g_w, dirty);
                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
             }
         }

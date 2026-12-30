@@ -111,15 +111,7 @@ final class Link {
     private final Object connected = new Object();
 
     private static final int POOL = 3;
-    private static final android.graphics.ColorMatrixColorFilter BGRA_SWAP =
-            new android.graphics.ColorMatrixColorFilter(new float[] {
-                    0, 0, 1, 0, 0,
-                    0, 1, 0, 0, 0,
-                    1, 0, 0, 0, 0,
-                    0, 0, 0, 0, 255
-            });
     private static final Paint SRC_PAINT = new Paint();
-    private static final ThreadLocal<Paint> DRAW_PAINT = ThreadLocal.withInitial(Paint::new);
 
     static {
         SRC_PAINT.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC));
@@ -405,14 +397,10 @@ final class Link {
         });
         taken.setAsynchronous(true);  // the next frame does not hold it up
         MAIN.sendMessage(taken);
-        Paint p = DRAW_PAINT.get();
-        if (paint != null) p.set(paint);
-        else p.reset();
-        p.setColorFilter(BGRA_SWAP);
-        canvas.drawBitmap(frame, null, to, p);
+        canvas.drawBitmap(frame, null, to, paint);
     }
 
-    /** Copies a part of the shared raw BGRA frame into an idle pooled bitmap without CPU R/B swizzling, and shows it. */
+    /** Copies a part of the shared RGBA frame (swapped to RGBA_8888 in host.cpp via NEON) into an idle pooled bitmap, and shows it. */
     private void copy(int x, int y, int w, int h) {
         if (sharedBytes == null || frame == null || w <= 0 || h <= 0) return;
         if (x < 0 || y < 0 || x + w > frameW || y + h > frameH) return;
