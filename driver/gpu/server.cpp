@@ -944,6 +944,22 @@ struct CacheRanges {
     }
 };
 
+struct DescKey {
+    VkDescriptorSetLayout layout = {};
+    std::vector<u64> handles;
+    bool operator==(const DescKey& o) const { return layout == o.layout && handles == o.handles; }
+};
+struct DescKeyHash {
+    size_t operator()(const DescKey& k) const {
+        u64 h = 0xcbf29ce484222325ull ^ reinterpret_cast<uintptr_t>(k.layout);
+        for (u64 v : k.handles) {
+            h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 32;
+        }
+        return size_t(h);
+    }
+};
+
 struct Submission {
     CacheRanges before, after;
     VkCommandPool pool = {};
@@ -951,12 +967,16 @@ struct Submission {
     VkFence fence = {};
     std::vector<VkDescriptorPool> pools;
     size_t pool_at = 0;
+    std::unordered_map<DescKey, VkDescriptorSet, DescKeyHash> desc_cache;
     std::vector<std::function<void()>> trash;
     std::vector<Finished> queries;
     std::vector<Place> read_at;
     std::vector<u64> read_size;
     u32 serial = 0;
     u32 barrier_count = 0;
+    u32 draws = 0;
+    u32 desc_hits = 0;
+    u32 desc_misses = 0;
     bool has_present = false;
     bool zc_present = false;
     u16 zc_slot = 0;
@@ -974,6 +994,9 @@ u32 g_perf_submits = 0;
 u32 g_perf_presents = 0;
 u32 g_perf_zc_presents = 0;
 u32 g_perf_barriers = 0;
+u32 g_perf_draws = 0;
+u32 g_perf_desc_hits = 0;
+u32 g_perf_desc_misses = 0;
 std::atomic<u32> g_perf_draw_auto_sync{0};
 
 void zc_notify_done(u16 slot, u32 w, u32 h, u32 gen, u32 serial);
@@ -1026,6 +1049,9 @@ void completion_thread() {
         g_perf_sync_us += (t2 - t1);
         g_perf_submits += 1;
         g_perf_barriers += s->barrier_count;
+        g_perf_draws += s->draws;
+        g_perf_desc_hits += s->desc_hits;
+        g_perf_desc_misses += s->desc_misses;
         if (s->has_present) g_perf_presents += 1;
         if (s->zc_present) g_perf_zc_presents += 1;
         if (g_perf_presents >= 120) {
@@ -1033,13 +1059,15 @@ void completion_thread() {
             const double fps = double(g_perf_presents) * 1e6 / double(elapsed);
             const double avg_fence = double(g_perf_fence_us) / (1000.0 * std::max(1u, g_perf_submits));
             const double avg_sync = double(g_perf_sync_us) / (1000.0 * std::max(1u, g_perf_submits));
-            log("[gpu] perf: %u presents in %llu ms (%.1f fps), avg fence=%.2f ms, sync=%.2f ms, submits=%u, barriers=%u, draw_auto_sync=%u, zc=%u/%u",
+            log("[gpu] perf: %u presents in %llu ms (%.1f fps), avg fence=%.2f ms, sync=%.2f ms, submits=%u, barriers=%u, draws=%u, desc=%u/%u, draw_auto_sync=%u, zc=%u/%u",
                 g_perf_presents, static_cast<unsigned long long>(elapsed / 1000), fps, avg_fence, avg_sync,
-                g_perf_submits, g_perf_barriers, g_perf_draw_auto_sync.exchange(0, std::memory_order_relaxed),
+                g_perf_submits, g_perf_barriers, g_perf_draws, g_perf_desc_hits, g_perf_desc_misses,
+                g_perf_draw_auto_sync.exchange(0, std::memory_order_relaxed),
                 g_perf_zc_presents, g_perf_presents);
             g_perf_window_us = t2;
             g_perf_fence_us = g_perf_sync_us = 0;
             g_perf_submits = g_perf_presents = g_perf_zc_presents = g_perf_barriers = 0;
+            g_perf_draws = g_perf_desc_hits = g_perf_desc_misses = 0;
         }
         std::lock_guard lk(g_mu);
         g_running.pop_front();
@@ -1085,7 +1113,11 @@ void start_submission() {
         s->queries.clear();
         s->read_at.clear();
         s->read_size.clear();
+        s->desc_cache.clear();
         s->barrier_count = 0;
+        s->draws = 0;
+        s->desc_hits = 0;
+        s->desc_misses = 0;
         s->has_present = false;
         s->zc_present = false;
         s->zc_slot = 0;
@@ -1614,11 +1646,20 @@ std::unordered_map<u32, std::unique_ptr<Context>> g_contexts;
 Context* g_ctx;
 
 // What the command buffer has. Everything is set again when `g_fresh` says so.
+constexpr u32 kDynBlendConst = 1;
+constexpr u32 kDynViewport   = 2;
+constexpr u32 kDynScissor    = 4;
+constexpr u32 kDynRaster     = 8;
+constexpr u32 kDynDepth      = 16;
+constexpr u32 kDynStencilRef = 32;
+constexpr u32 kDynAll        = 63;
+
 struct Recorded {
     bool rendering = false;
     bool fresh = true;       // nothing is set in this command buffer
-    bool state = true;       // some dynamic state changed
-    bool vertices = true;
+    u32 dyn_dirty = kDynAll; // subset of dynamic states that changed
+    bool vb_dirty = true;
+    bool ib_dirty = true;
     bool pipeline_dirty = true;
     VkPipeline pipeline = {};
     VkPipelineLayout layout = {};
@@ -1973,20 +2014,26 @@ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipeli
     if (!same) {
         s.set = {};
         if (!v->info.slots.empty()) {
-            s.set = take_set(v->set);
             static std::vector<VkWriteDescriptorSet> w;
-            static std::deque<VkDescriptorBufferInfo> bi;
-            static std::deque<VkDescriptorImageInfo> ii;
-            static std::deque<VkBufferView> tv;
-            w.clear(), bi.clear(), ii.clear(), tv.clear();
+            static std::vector<VkDescriptorBufferInfo> bi;
+            static std::vector<VkDescriptorImageInfo> ii;
+            static std::vector<VkBufferView> tv;
+            static std::vector<std::pair<u32, u32>> w_ref;  // (kind: 1=buf,2=img,3=texel, index)
+            static DescKey key;
+            w.clear(), bi.clear(), ii.clear(), tv.clear(), w_ref.clear();
+            key.layout = v->set;
+            key.handles.clear();
+            bool can_cache = true;
             u32 cb = 0;
             for (auto& x : v->info.slots) {
-                VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.set, x.binding, 0, 1, descriptor_type(x.kind)};
+                VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, {}, x.binding, 0, 1, descriptor_type(x.kind)};
                 auto buffer = [&](Place at, u64 offset, u64 size) {
+                    can_cache = false;
                     track({at.arena, u32(at.offset + offset)}, size, x.kind != dxbc::Kind::RawBuffer);
-                    bi.push_back({g_arenas[at.arena].buffer, at.offset + offset, size});
-                    if (!at.arena) bi.back() = {g_nothing[x.kind != dxbc::Kind::RawBuffer].buffer, 0, VK_WHOLE_SIZE};
-                    d.pBufferInfo = &bi.back();
+                    const u32 idx = u32(bi.size());
+                    if (at.arena) bi.push_back({g_arenas[at.arena].buffer, at.offset + offset, size});
+                    else bi.push_back({g_nothing[x.kind != dxbc::Kind::RawBuffer].buffer, 0, VK_WHOLE_SIZE});
+                    w_ref.push_back({1, idx});
                 };
                 View* view = nullptr;
                 if (x.binding >= dxbc::kUavs) {
@@ -1996,30 +2043,45 @@ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipeli
                     view = g_views.get(s.textures[x.slot]);
                 }
                 switch (x.kind) {
-                case dxbc::Kind::Constants:
-                    bi.push_back({buffers[cb] ? buffers[cb] : g_nothing[0].buffer, 0, buffers[cb] ? 65536 : VK_WHOLE_SIZE});
+                case dxbc::Kind::Constants: {
+                    VkBuffer buf = buffers[cb] ? buffers[cb] : g_nothing[0].buffer;
+                    const u64 sz = buffers[cb] ? 65536 : VK_WHOLE_SIZE;
+                    const u32 idx = u32(bi.size());
+                    bi.push_back({buf, 0, sz});
+                    w_ref.push_back({1, idx});
+                    key.handles.push_back(reinterpret_cast<uintptr_t>(buf));
                     ++cb;
-                    d.pBufferInfo = &bi.back();
                     break;
+                }
                 case dxbc::Kind::Sampler: {
                     auto* q = g_samplers.get(s.samplers[x.slot]);
-                    ii.push_back({q ? q->sampler : g_plain_sampler, {}, {}});
-                    d.pImageInfo = &ii.back();
+                    VkSampler samp = q ? q->sampler : g_plain_sampler;
+                    const u32 idx = u32(ii.size());
+                    ii.push_back({samp, {}, {}});
+                    w_ref.push_back({2, idx});
+                    key.handles.push_back(reinterpret_cast<uintptr_t>(samp));
                     break;
                 }
                 case dxbc::Kind::Texture:
-                case dxbc::Kind::Image:
-                    ii.push_back({{}, view ? view_as(*view, x.dim) : VkImageView{}, VK_IMAGE_LAYOUT_GENERAL});
-                    if (!ii.back().imageView) ii.back().imageView = g_nothing[x.kind == dxbc::Kind::Image].view[x.dim];
-                    d.pImageInfo = &ii.back();
+                case dxbc::Kind::Image: {
+                    VkImageView iv = view ? view_as(*view, x.dim) : VkImageView{};
+                    if (!iv) iv = g_nothing[x.kind == dxbc::Kind::Image].view[x.dim];
+                    const u32 idx = u32(ii.size());
+                    ii.push_back({{}, iv, VK_IMAGE_LAYOUT_GENERAL});
+                    w_ref.push_back({2, idx});
+                    key.handles.push_back(reinterpret_cast<uintptr_t>(iv));
                     break;
+                }
                 case dxbc::Kind::TypedBuffer:
                 case dxbc::Kind::ImageBuffer:
                     for (u32 i = 0; i < x.count; ++i) {
                         const std::vector<VkBufferView>* views = view && view->is.dimension == dxbc::Buffer ? &texel_views(*view) : nullptr;
-                        tv.push_back(views && i < views->size() ? (*views)[i] : VkBufferView{});
-                        if (!tv.back()) tv.back() = g_nothing[x.kind == dxbc::Kind::ImageBuffer].texels;
-                        d.pTexelBufferView = &tv.back();
+                        VkBufferView bv = views && i < views->size() ? (*views)[i] : VkBufferView{};
+                        if (!bv) bv = g_nothing[x.kind == dxbc::Kind::ImageBuffer].texels;
+                        const u32 idx = u32(tv.size());
+                        tv.push_back(bv);
+                        w_ref.push_back({3, idx});
+                        key.handles.push_back(reinterpret_cast<uintptr_t>(bv));
                         d.dstArrayElement = i;
                         if (i + 1 < x.count) w.push_back(d);
                     }
@@ -2036,7 +2098,26 @@ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipeli
                 }
                 w.push_back(d);
             }
-            vkUpdateDescriptorSets(g_dev, u32(w.size()), w.data(), 0, nullptr);
+            if (can_cache) {
+                auto it = g_now->desc_cache.find(key);
+                if (it != g_now->desc_cache.end()) {
+                    s.set = it->second;
+                    g_now->desc_hits += 1;
+                }
+            }
+            if (!s.set) {
+                s.set = take_set(v->set);
+                g_now->desc_misses += 1;
+                for (size_t i = 0; i < w.size(); ++i) {
+                    w[i].dstSet = s.set;
+                    const auto [kind, idx] = w_ref[i];
+                    if (kind == 1) w[i].pBufferInfo = &bi[idx];
+                    else if (kind == 2) w[i].pImageInfo = &ii[idx];
+                    else w[i].pTexelBufferView = &tv[idx];
+                }
+                vkUpdateDescriptorSets(g_dev, u32(w.size()), w.data(), 0, nullptr);
+                if (can_cache) g_now->desc_cache.emplace(key, s.set);
+            }
         }
         s.dirty = false;
         s.set_for = v;
@@ -2051,7 +2132,8 @@ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipeli
 }
 
 void touch_all() {  // a new command buffer, or another context
-    g_rec.fresh = g_rec.state = g_rec.vertices = g_rec.pipeline_dirty = true;
+    g_rec.fresh = g_rec.vb_dirty = g_rec.ib_dirty = g_rec.pipeline_dirty = true;
+    g_rec.dyn_dirty = kDynAll;
     g_rec.pipeline = {};
     g_rec.layout = {};
     if (g_ctx)
@@ -2123,7 +2205,7 @@ bool two_passes() {
 bool prepare_pipeline() {
     auto& x = *g_ctx;
     static PipelineKey k;
-    if (!g_rec.pipeline_dirty && !(g_old && (g_rec.state || g_rec.vertices))) return g_pipe && g_pipe->pipeline;
+    if (!g_rec.pipeline_dirty && !(g_old && (g_rec.dyn_dirty || g_rec.vb_dirty || g_rec.ib_dirty))) return g_pipe && g_pipe->pipeline;
     memset(&k, 0, sizeof k);
     g_pipe = nullptr;
     Shader* sh[5];
@@ -2203,87 +2285,110 @@ bool prepare_pipeline() {
 
 void set_state() {
     auto& x = *g_ctx;
-    VkViewport v[16];
-    VkRect2D r[16];
-    u32 n = std::clamp(x.viewports.count, 1u, 16u);
+    const u32 dirty = g_rec.dyn_dirty;
+    if (!dirty) return;
     auto* raster = g_rasters.get(x.raster);
-    for (u32 i = 0; i < n; ++i) {
-        auto* f = x.viewports.v[i];  // x, y, width, height, near, far; y grows the other way
-        bool there = i < x.viewports.count && f[2] > 0 && f[3] > 0;
-        v[i] = there ? VkViewport{f[0], f[1] + f[3], f[2], -f[3], f[4], f[5]} : VkViewport{0, 1, 1, -1, 0, 1};
-        // The pixels whose middle is in the viewport. PowerVR draws a little past its edge otherwise.
-        auto edge = [](float at) { return int(std::clamp(std::ceil(at - 0.5f), 0.f, 32768.f)); };
-        int l = edge(f[0]), t = edge(f[1]), right = edge(f[0] + f[2]), bottom = edge(f[1] + f[3]);
-        if (raster && raster->is.scissor) {
-            auto* q = x.scissors.r[i];
-            if (i >= x.scissors.count) there = false;
-            else l = std::max(l, q[0]), t = std::max(t, q[1]), right = std::min(right, q[2]), bottom = std::min(bottom, q[3]);
+    auto* d = g_depths.get(x.depth);
+    if (dirty & kDynBlendConst) vkCmdSetBlendConstants(g_cmd, x.factor);
+    if (dirty & (kDynViewport | kDynScissor)) {
+        VkViewport v[16];
+        VkRect2D r[16];
+        u32 n = std::clamp(x.viewports.count, 1u, 16u);
+        for (u32 i = 0; i < n; ++i) {
+            auto* f = x.viewports.v[i];  // x, y, width, height, near, far; y grows the other way
+            bool there = i < x.viewports.count && f[2] > 0 && f[3] > 0;
+            if (dirty & kDynViewport)
+                v[i] = there ? VkViewport{f[0], f[1] + f[3], f[2], -f[3], f[4], f[5]} : VkViewport{0, 1, 1, -1, 0, 1};
+            if (dirty & kDynScissor) {
+                // The pixels whose middle is in the viewport. PowerVR draws a little past its edge otherwise.
+                auto edge = [](float at) { return int(std::clamp(std::ceil(at - 0.5f), 0.f, 32768.f)); };
+                int l = edge(f[0]), t = edge(f[1]), right = edge(f[0] + f[2]), bottom = edge(f[1] + f[3]);
+                if (raster && raster->is.scissor) {
+                    auto* q = x.scissors.r[i];
+                    if (i >= x.scissors.count) there = false;
+                    else l = std::max(l, q[0]), t = std::max(t, q[1]), right = std::min(right, q[2]), bottom = std::min(bottom, q[3]);
+                }
+                there = there && right > l && bottom > t;
+                r[i] = there ? VkRect2D{{l, t}, {u32(right - l), u32(bottom - t)}} : VkRect2D{};
+            }
         }
-        there = there && right > l && bottom > t;
-        r[i] = there ? VkRect2D{{l, t}, {u32(right - l), u32(bottom - t)}} : VkRect2D{};
+        if (g_old) {
+            if (dirty & kDynViewport) vkCmdSetViewport(g_cmd, 0, 1, v);
+            if (dirty & kDynScissor) vkCmdSetScissor(g_cmd, 0, 1, r);
+        } else {
+            if (dirty & kDynViewport) vkCmdSetViewportWithCount(g_cmd, n, v);
+            if (dirty & kDynScissor) vkCmdSetScissorWithCount(g_cmd, n, r);
+        }
     }
-    vkCmdSetBlendConstants(g_cmd, x.factor);
     if (g_old) {
-        vkCmdSetViewport(g_cmd, 0, 1, v);
-        vkCmdSetScissor(g_cmd, 0, 1, r);
-        auto* d = g_depths.get(x.depth);
-        vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster && g_can.depthBiasClamp ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
-        vkCmdSetStencilReference(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, x.stencil_ref);
-        vkCmdSetStencilCompareMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.read_mask : 0xFF);
-        vkCmdSetStencilWriteMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.write_mask : 0xFF);
-        g_rec.state = false;
+        if (dirty & kDynRaster)
+            vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster && g_can.depthBiasClamp ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
+        if (dirty & kDynStencilRef)
+            vkCmdSetStencilReference(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, x.stencil_ref);
+        if (dirty & kDynDepth) {
+            vkCmdSetStencilCompareMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.read_mask : 0xFF);
+            vkCmdSetStencilWriteMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.write_mask : 0xFF);
+        }
+        g_rec.dyn_dirty = 0;
         return;
     }
-    vkCmdSetViewportWithCount(g_cmd, n, v);
-    vkCmdSetScissorWithCount(g_cmd, n, r);
-    vkCmdSetCullMode(g_cmd, !raster || raster->is.cull == 3 ? VK_CULL_MODE_BACK_BIT : raster->is.cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
-    vkCmdSetFrontFace(g_cmd, raster && raster->is.ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
-    auto* d = g_depths.get(x.depth);
-    bool has = x.targets.depth != 0;
-    vkCmdSetDepthTestEnable(g_cmd, has && (!d || d->is.enable));
-    vkCmdSetDepthWriteEnable(g_cmd, has && (!d || d->is.write));
-    vkCmdSetDepthCompareOp(g_cmd, d && d->is.func ? VkCompareOp(d->is.func - 1) : VK_COMPARE_OP_LESS);
-    vkCmdSetStencilTestEnable(g_cmd, has && d && d->is.stencil);
-    vkCmdSetStencilReference(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, x.stencil_ref);
-    vkCmdSetStencilCompareMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.read_mask : 0xFF);
-    vkCmdSetStencilWriteMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.write_mask : 0xFF);
-    for (int back = 0; back < 2; ++back) {
-        StencilFace f = d ? (back ? d->is.back : d->is.front) : StencilFace{1, 1, 1, 8};
-        vkCmdSetStencilOp(g_cmd, back ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT, kStencilOps[f.fail % 9], kStencilOps[f.pass % 9], kStencilOps[f.depth_fail % 9],
-                          f.func ? VkCompareOp(f.func - 1) : VK_COMPARE_OP_ALWAYS);
+    if (dirty & kDynRaster) {
+        vkCmdSetCullMode(g_cmd, !raster || raster->is.cull == 3 ? VK_CULL_MODE_BACK_BIT : raster->is.cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+        vkCmdSetFrontFace(g_cmd, raster && raster->is.ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+        vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
     }
-    g_rec.state = false;
+    if (dirty & kDynStencilRef)
+        vkCmdSetStencilReference(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, x.stencil_ref);
+    if (dirty & kDynDepth) {
+        bool has = x.targets.depth != 0;
+        vkCmdSetDepthTestEnable(g_cmd, has && (!d || d->is.enable));
+        vkCmdSetDepthWriteEnable(g_cmd, has && (!d || d->is.write));
+        vkCmdSetDepthCompareOp(g_cmd, d && d->is.func ? VkCompareOp(d->is.func - 1) : VK_COMPARE_OP_LESS);
+        vkCmdSetStencilTestEnable(g_cmd, has && d && d->is.stencil);
+        vkCmdSetStencilCompareMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.read_mask : 0xFF);
+        vkCmdSetStencilWriteMask(g_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d ? d->is.write_mask : 0xFF);
+        for (int back = 0; back < 2; ++back) {
+            StencilFace f = d ? (back ? d->is.back : d->is.front) : StencilFace{1, 1, 1, 8};
+            vkCmdSetStencilOp(g_cmd, back ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT, kStencilOps[f.fail % 9], kStencilOps[f.pass % 9], kStencilOps[f.depth_fail % 9],
+                              f.func ? VkCompareOp(f.func - 1) : VK_COMPARE_OP_ALWAYS);
+        }
+    }
+    g_rec.dyn_dirty = 0;
 }
 
 VkBuffer g_zeros;  // reads as nought
 
 void set_vertices() {
     auto& x = *g_ctx;
-    VkBuffer b[33];
-    VkDeviceSize o[33], stride[33];
-    u32 n = 0;
-    if (auto* l = g_layouts.get(x.layout))
-        for (u32 slot : l->slots) {
-            auto& v = x.vertex[slot & 31];
-            Buffer* q = use_buffer(v.buffer);
-            if (g_stepped[n].buffer) {
-                b[n] = g_stepped[n].buffer, o[n] = 0, stride[n] = v.stride, ++n;
-                continue;
+    if (g_rec.vb_dirty) {
+        VkBuffer b[33];
+        VkDeviceSize o[33], stride[33];
+        u32 n = 0;
+        if (auto* l = g_layouts.get(x.layout))
+            for (u32 slot : l->slots) {
+                auto& v = x.vertex[slot & 31];
+                Buffer* q = use_buffer(v.buffer);
+                if (g_stepped[n].buffer) {
+                    b[n] = g_stepped[n].buffer, o[n] = 0, stride[n] = v.stride, ++n;
+                    continue;
+                }
+                b[n] = q ? g_arenas[q->at.arena].buffer : g_zeros;
+                o[n] = q ? q->at.offset + v.offset : 0;
+                stride[n++] = q ? v.stride : 0;
             }
-            b[n] = q ? g_arenas[q->at.arena].buffer : g_zeros;
-            o[n] = q ? q->at.offset + v.offset : 0;
-            stride[n++] = q ? v.stride : 0;
+        if (n < g_props.limits.maxVertexInputBindings) b[n] = g_zeros, o[n] = stride[n] = 0, ++n;  // what a shader reads that the layout does not have
+        if (g_old) vkCmdBindVertexBuffers(g_cmd, 0, n, b, o);
+        else {
+            if (lacks("strides")) std::reverse(stride, stride + n);
+            vkCmdBindVertexBuffers2(g_cmd, 0, n, b, o, nullptr, stride);
         }
-    if (n < g_props.limits.maxVertexInputBindings) b[n] = g_zeros, o[n] = stride[n] = 0, ++n;  // what a shader reads that the layout does not have
-    if (g_old) vkCmdBindVertexBuffers(g_cmd, 0, n, b, o);
-    else {
-        if (lacks("strides")) std::reverse(stride, stride + n);
-        vkCmdBindVertexBuffers2(g_cmd, 0, n, b, o, nullptr, stride);
+        g_rec.vb_dirty = false;
     }
-    if (Buffer* q = use_buffer(x.index))
-        vkCmdBindIndexBuffer(g_cmd, g_arenas[q->at.arena].buffer, q->at.offset + x.index_offset, x.index_format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-    g_rec.vertices = false;
+    if (g_rec.ib_dirty) {
+        if (Buffer* q = use_buffer(x.index))
+            vkCmdBindIndexBuffer(g_cmd, g_arenas[q->at.arena].buffer, q->at.offset + x.index_offset, x.index_format == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        g_rec.ib_dirty = false;
+    }
 }
 
 bool g_streaming = false;
@@ -2321,8 +2426,9 @@ bool before_draw() {
     }
     for (u32 i = 0; i < 5; ++i)
         if (g_vs[i]) bind_stage(x.stage[i], g_vs[i], g_pipe->layout, set_of(i), VK_PIPELINE_BIND_POINT_GRAPHICS, x.targets.uav, x.targets.uav_start, x.targets.uav_count);
-    if (g_rec.state) set_state();
-    if (g_rec.vertices) set_vertices();
+    if (g_rec.dyn_dirty) set_state();
+    if (g_rec.vb_dirty || g_rec.ib_dirty) set_vertices();
+    g_now->draws += 1;
     Shader* so = g_shaders.get(x.stage[2].shader);
     g_streaming = false;
     if (p_begin_xfb && so && !so->so.empty() && !g_first_pass) {
@@ -2404,7 +2510,7 @@ bool step_instances(u32 first, u32 count) {
     }
     if (any) {
         mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        g_rec.vertices = true;
+        g_rec.vb_dirty = true;
     }
     return any;
 }
@@ -2426,7 +2532,7 @@ void draw(F f, u32 first = 0, u32 count = 0) {
     g_passes = 1;
     if (stepped) {
         std::fill_n(g_stepped, 33, Stepped{});
-        g_rec.vertices = true;
+        g_rec.vb_dirty = true;
     }
 }
 
@@ -3189,17 +3295,35 @@ void run(const Command* c) {
         auto& k = as<BufferCmd>(c);
         if (Buffer* b = g_buffers.get(k.id)) {
             b->at = k.at;
-            if (b->bind & 3) g_rec.vertices = true;  // vertices or indices; constants are looked up for every draw
+            if (b->bind & 1) g_rec.vb_dirty = true;
+            if (b->bind & 2) g_rec.ib_dirty = true;
             if (b->bind & 0x88)
                 for (auto& s : x.stage) s.dirty = true;
         }
         break;
     }
-    case Op::DestroyBuffer: destroy_later(g_buffers, as<ObjectCmd>(c).id); break;
+    case Op::DestroyBuffer: {
+        u32 id = as<ObjectCmd>(c).id;
+        destroy_later(g_buffers, id);
+        for (auto& v : x.vertex)
+            if (v.buffer == id) v.buffer = 0, g_rec.vb_dirty = true;
+        if (x.index == id) x.index = 0, g_rec.ib_dirty = true;
+        break;
+    }
     case Op::CreateView: create_view(as<ViewCmd>(c)); break;
     case Op::DestroyView: {
         u32 id = as<ObjectCmd>(c).id;
         flush_clears();
+        for (auto& s : x.stage)
+            for (u32 i = 0; i < std::size(s.textures); ++i)
+                if (s.textures[i] == id) {
+                    s.textures[i] = 0;
+                    s.dirty = true;
+                    if (s.texels.erase(i)) g_rec.pipeline_dirty = true;
+                }
+        for (u32& t : x.targets.target)
+            if (t == id) t = 0, g_rec.pipeline_dirty = true;
+        if (x.targets.depth == id) x.targets.depth = 0, g_rec.pipeline_dirty = true, g_rec.dyn_dirty |= kDynDepth;
         if (auto v = g_views[id]) {
             g_views[id] = nullptr;
             later([v] {
@@ -3224,6 +3348,8 @@ void run(const Command* c) {
     }
     case Op::DestroyShader: {  // its pipelines stay in the table: they are few, and their keys must not come back
         u32 id = as<ObjectCmd>(c).id;
+        for (auto& s : x.stage)
+            if (s.shader == id) s.shader = 0, g_rec.pipeline_dirty = true;
         static std::vector<std::shared_ptr<Shader>> kept;
         if (g_shaders.get(id)) kept.push_back(g_shaders[id]);
         g_shaders[id] = nullptr;
@@ -3241,11 +3367,26 @@ void run(const Command* c) {
     }
     case Op::DestroyLayout: break;  // the driver does not give the number out again: pipelines are kept by it
     case Op::CreateBlend: g_blends[as<BlendCmd>(c).id] = std::make_shared<State<BlendCmd>>(State<BlendCmd>{as<BlendCmd>(c)}); break;
-    case Op::DestroyBlend: g_blends[as<ObjectCmd>(c).id] = nullptr; break;
+    case Op::DestroyBlend: {
+        u32 id = as<ObjectCmd>(c).id;
+        if (x.blend == id) x.blend = 0, g_rec.pipeline_dirty = true;
+        g_blends[id] = nullptr;
+        break;
+    }
     case Op::CreateDepth: g_depths[as<DepthCmd>(c).id] = std::make_shared<State<DepthCmd>>(State<DepthCmd>{as<DepthCmd>(c)}); break;
-    case Op::DestroyDepth: g_depths[as<ObjectCmd>(c).id] = nullptr; break;
+    case Op::DestroyDepth: {
+        u32 id = as<ObjectCmd>(c).id;
+        if (x.depth == id) x.depth = 0, g_rec.dyn_dirty |= kDynDepth;
+        g_depths[id] = nullptr;
+        break;
+    }
     case Op::CreateRaster: g_rasters[as<RasterCmd>(c).id] = std::make_shared<State<RasterCmd>>(State<RasterCmd>{as<RasterCmd>(c)}); break;
-    case Op::DestroyRaster: g_rasters[as<ObjectCmd>(c).id] = nullptr; break;
+    case Op::DestroyRaster: {
+        u32 id = as<ObjectCmd>(c).id;
+        if (x.raster == id) x.raster = 0, g_rec.pipeline_dirty = true, g_rec.dyn_dirty |= kDynRaster | kDynScissor;
+        g_rasters[id] = nullptr;
+        break;
+    }
     case Op::CreateSampler: {
         auto s = std::make_shared<SamplerState>();
         s->sampler = make_sampler(as<SamplerCmd>(c));
@@ -3254,6 +3395,9 @@ void run(const Command* c) {
     }
     case Op::DestroySampler: {
         u32 id = as<ObjectCmd>(c).id;
+        for (auto& st : x.stage)
+            for (u32& sm : st.samplers)
+                if (sm == id) sm = 0, st.dirty = true;
         if (auto s = g_samplers[id]) later([s] { vkDestroySampler(g_dev, s->sampler, nullptr); });
         g_samplers[id] = nullptr;
         break;
@@ -3338,22 +3482,43 @@ void run(const Command* c) {
 
     case Op::VertexBuffers: {
         auto& k = as<VertexBuffersCmd>(c);
-        memcpy(x.vertex + k.start, &k + 1, k.count * sizeof(VertexBuffer));
-        g_rec.vertices = true;
+        const size_t bytes = k.count * sizeof(VertexBuffer);
+        if (memcmp(x.vertex + k.start, &k + 1, bytes) != 0) {
+            memcpy(x.vertex + k.start, &k + 1, bytes);
+            g_rec.vb_dirty = true;
+        }
         break;
     }
     case Op::IndexBuffer: {
         auto& k = as<IndexBufferCmd>(c);
-        x.index = k.buffer, x.index_format = k.format, x.index_offset = k.offset;
-        g_rec.vertices = true;
+        if (x.index != k.buffer || x.index_format != k.format || x.index_offset != k.offset) {
+            x.index = k.buffer, x.index_format = k.format, x.index_offset = k.offset;
+            g_rec.ib_dirty = true;
+        }
         break;
     }
-    case Op::Topology: x.topology = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = true; break;
-    case Op::Layout: x.layout = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = g_rec.vertices = true; break;
+    case Op::Topology: {
+        const u32 id = as<ObjectCmd>(c).id;
+        if (x.topology != id) {
+            x.topology = id;
+            g_rec.pipeline_dirty = true;
+        }
+        break;
+    }
+    case Op::Layout: {
+        const u32 id = as<ObjectCmd>(c).id;
+        if (x.layout != id) {
+            x.layout = id;
+            g_rec.pipeline_dirty = g_rec.vb_dirty = true;
+        }
+        break;
+    }
     case Op::Shader: {
         auto& k = as<ObjectCmd>(c);
-        x.stage[k.value].shader = k.id;
-        g_rec.pipeline_dirty = true;
+        if (x.stage[k.value].shader != k.id) {
+            x.stage[k.value].shader = k.id;
+            g_rec.pipeline_dirty = true;
+        }
         break;
     }
     case Op::Constants: {
@@ -3368,30 +3533,38 @@ void run(const Command* c) {
     case Op::Textures: {
         auto& k = as<BindCmd>(c);
         auto& s = x.stage[k.stage];
-        memcpy(s.textures + k.start, &k + 1, k.count * 4);
-        for (u32 i = k.start; i < k.start + k.count; ++i) {
-            View* v = g_views.get(s.textures[i]);
-            const dxbc::Texels in = v ? v->in : dxbc::Texels{};
-            if (in != dxbc::Texels{}) {
-                auto& old = s.texels[i];
-                if (old != in) g_rec.pipeline_dirty = true;
-                old = in;
-            } else if (s.texels.erase(i)) g_rec.pipeline_dirty = true;
+        const size_t bytes = k.count * 4;
+        if (memcmp(s.textures + k.start, &k + 1, bytes) != 0) {
+            memcpy(s.textures + k.start, &k + 1, bytes);
+            for (u32 i = k.start; i < k.start + k.count; ++i) {
+                View* v = g_views.get(s.textures[i]);
+                const dxbc::Texels in = v ? v->in : dxbc::Texels{};
+                if (in != dxbc::Texels{}) {
+                    auto& old = s.texels[i];
+                    if (old != in) g_rec.pipeline_dirty = true;
+                    old = in;
+                } else if (s.texels.erase(i)) g_rec.pipeline_dirty = true;
+            }
+            s.dirty = true;
         }
-        s.dirty = true;
         break;
     }
     case Op::Samplers: {
         auto& k = as<BindCmd>(c);
-        memcpy(x.stage[k.stage].samplers + k.start, &k + 1, k.count * 4);
-        x.stage[k.stage].dirty = true;
+        const size_t bytes = k.count * 4;
+        if (memcmp(x.stage[k.stage].samplers + k.start, &k + 1, bytes) != 0) {
+            memcpy(x.stage[k.stage].samplers + k.start, &k + 1, bytes);
+            x.stage[k.stage].dirty = true;
+        }
         break;
     }
     case Op::Targets: {
         auto& k = as<TargetsCmd>(c);
         bool same = !memcmp(k.target, x.targets.target, sizeof k.target) && k.depth == x.targets.depth;
+        const bool depth_presence_changed = (k.depth != 0) != (x.targets.depth != 0);
+        const bool had_uavs = k.uav_count || x.targets.uav_count;
         if (!same) end_rendering();
-        if (k.uav_count || x.targets.uav_count) {
+        if (had_uavs) {
             end_rendering();
             mark_dirty(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             for (int i = 0; i < 5; ++i) x.stage[i].dirty = true;
@@ -3404,7 +3577,8 @@ void run(const Command* c) {
                 vkCmdUpdateBuffer(g_cmd, g_arenas[v->is.counter.arena].buffer, v->is.counter.offset, 4, &k.counts[i]);
                 mark_dirty(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             }
-        g_rec.pipeline_dirty = g_rec.state = true;
+        if (!same || had_uavs) g_rec.pipeline_dirty = true;
+        if (depth_presence_changed) g_rec.dyn_dirty |= kDynDepth;
         break;
     }
     case Op::ComputeUavs: {
@@ -3420,17 +3594,55 @@ void run(const Command* c) {
             }
         break;
     }
-    case Op::Viewports: x.viewports = as<ViewportsCmd>(c); g_rec.state = true; break;
-    case Op::Scissors: x.scissors = as<ScissorsCmd>(c); g_rec.state = true; break;
-    case Op::Blend: {
-        auto& k = as<BlendStateCmd>(c);
-        x.blend = k.id, x.blend_mask = k.mask;
-        memcpy(x.factor, k.factor, sizeof k.factor);
-        g_rec.pipeline_dirty = g_rec.state = true;
+    case Op::Viewports: {
+        auto& k = as<ViewportsCmd>(c);
+        if (x.viewports.count != k.count || memcmp(x.viewports.v, k.v, std::min(k.count, 16u) * sizeof(k.v[0])) != 0) {
+            x.viewports = k;
+            g_rec.dyn_dirty |= kDynViewport | kDynScissor;
+        }
         break;
     }
-    case Op::DepthState: x.depth = as<ObjectCmd>(c).id, x.stencil_ref = as<ObjectCmd>(c).value; g_rec.state = true; break;
-    case Op::Raster: x.raster = as<ObjectCmd>(c).id; g_rec.pipeline_dirty = g_rec.state = true; break;
+    case Op::Scissors: {
+        auto& k = as<ScissorsCmd>(c);
+        if (x.scissors.count != k.count || memcmp(x.scissors.r, k.r, std::min(k.count, 16u) * sizeof(k.r[0])) != 0) {
+            x.scissors = k;
+            g_rec.dyn_dirty |= kDynScissor;
+        }
+        break;
+    }
+    case Op::Blend: {
+        auto& k = as<BlendStateCmd>(c);
+        if (x.blend != k.id || x.blend_mask != k.mask) {
+            x.blend = k.id, x.blend_mask = k.mask;
+            g_rec.pipeline_dirty = true;
+        }
+        if (memcmp(x.factor, k.factor, sizeof k.factor) != 0) {
+            memcpy(x.factor, k.factor, sizeof k.factor);
+            g_rec.dyn_dirty |= kDynBlendConst;
+        }
+        break;
+    }
+    case Op::DepthState: {
+        auto& k = as<ObjectCmd>(c);
+        if (x.depth != k.id) {
+            x.depth = k.id;
+            g_rec.dyn_dirty |= kDynDepth;
+        }
+        if (x.stencil_ref != k.value) {
+            x.stencil_ref = k.value;
+            g_rec.dyn_dirty |= kDynStencilRef;
+        }
+        break;
+    }
+    case Op::Raster: {
+        const u32 id = as<ObjectCmd>(c).id;
+        if (x.raster != id) {
+            x.raster = id;
+            g_rec.pipeline_dirty = true;
+            g_rec.dyn_dirty |= kDynRaster | kDynScissor;
+        }
+        break;
+    }
     case Op::StreamTargets: {
         auto& k = as<StreamTargetsCmd>(c);
         x.streams = k;
