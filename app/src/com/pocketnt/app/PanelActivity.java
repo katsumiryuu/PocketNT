@@ -570,7 +570,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
             screenKeys.place();
         });
         dock.setVisibility(View.GONE);
-        screenKeys = new ScreenKeys(frame, panel);
+        screenKeys = new ScreenKeys(frame, panel, () -> session.gamepads());
 
         panel.onKeyboard(height -> {
             keys.setVisibility(height > 0 ? View.VISIBLE : View.GONE);
