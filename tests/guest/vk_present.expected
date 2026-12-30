@@ -1,0 +1,11 @@
+device: 0
+surface: 0
+support: 1
+swapchain bgra: 0
+present bgra: 0
+swapchain resized: 0
+present resized: 0
+swapchain rgba: 0
+present rgba: 0
+done
+[exit 0]

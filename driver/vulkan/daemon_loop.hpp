@@ -17,6 +17,8 @@ struct ControlHandler {
     virtual i32 on_query(Op op, const u8* in, u32 in_size, std::vector<u8>& out) = 0;
     // Allocates/exports a memory FD for `size` bytes. Return non-zero id and valid fd on success.
     virtual bool on_map_memory(u32 flags, u64 size, u32& out_id, int& out_fd) = 0;
+    // Returns a duplicated memfd and frame geometry for a swapchain's present buffer.
+    virtual bool on_swapchain_buffer(u64, u64, SwapchainBufferInfo&, int&) { return false; }
 };
 
 // Services one control packet on `sock_fd` if available.

@@ -56,17 +56,165 @@ struct SurfaceState {
     u64 hwnd = 0;
 };
 
+VkImageLayout sanitize_layout(VkImageLayout layout) {
+    return layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : layout;
+}
+
+bool is_supported_swapchain_format(u32 fmt) {
+    return fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_UNORM ||
+           fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB;
+}
+
 struct SwapchainState {
     u64 owner_device = 0;
     u64 surface = 0;
+    u64 hwnd = 0;
     VkDevice device = VK_NULL_HANDLE;
     u32 width = 0;
     u32 height = 0;
     u32 format = 0;
+    u32 stride = 0;
     u32 next_index = 0;
+    u64 frame_bytes = 0;
+    u64 map_bytes = 0;
+    int present_fd = -1;
+    void* present_map = nullptr;
+    VkCommandPool present_pool = VK_NULL_HANDLE;
+    VkCommandBuffer present_cmd = VK_NULL_HANDLE;
+    VkFence present_fence = VK_NULL_HANDLE;
+    VkBuffer staging_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    void* staging_ptr = nullptr;
+    bool staging_coherent = false;
+    bool present_inflight = false;
     std::vector<u64> image_handles;
     std::vector<u64> memory_handles;
+    std::vector<VkImageLayout> image_layouts;
 };
+
+void destroy_swapchain_present(SwapchainState& sw) {
+    if (sw.device != VK_NULL_HANDLE) {
+        if (sw.present_fence != VK_NULL_HANDLE) {
+            vkDestroyFence(sw.device, sw.present_fence, nullptr);
+            sw.present_fence = VK_NULL_HANDLE;
+        }
+        sw.present_inflight = false;
+        if (sw.present_pool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(sw.device, sw.present_pool, nullptr);
+            sw.present_pool = VK_NULL_HANDLE;
+            sw.present_cmd = VK_NULL_HANDLE;
+        }
+        if (sw.staging_ptr && sw.staging_mem != VK_NULL_HANDLE) {
+            vkUnmapMemory(sw.device, sw.staging_mem);
+            sw.staging_ptr = nullptr;
+        }
+        if (sw.staging_buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(sw.device, sw.staging_buf, nullptr);
+            sw.staging_buf = VK_NULL_HANDLE;
+        }
+        if (sw.staging_mem != VK_NULL_HANDLE) {
+            vkFreeMemory(sw.device, sw.staging_mem, nullptr);
+            sw.staging_mem = VK_NULL_HANDLE;
+        }
+    }
+    if (sw.present_map && sw.present_map != MAP_FAILED) {
+        munmap(sw.present_map, static_cast<size_t>(sw.map_bytes));
+        sw.present_map = nullptr;
+    }
+    if (sw.present_fd >= 0) {
+        ::close(sw.present_fd);
+        sw.present_fd = -1;
+    }
+    sw.map_bytes = 0;
+}
+
+bool init_swapchain_present(const LogicalDeviceState& dev, SwapchainState& sw) {
+    sw.frame_bytes = static_cast<u64>(sw.width) * sw.height * 4ull;
+    sw.stride = sw.width * 4u;
+    sw.map_bytes = (sw.frame_bytes + 4095ull) & ~4095ull;
+
+    sw.present_fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-present", MFD_CLOEXEC));
+    if (sw.present_fd < 0 || ftruncate(sw.present_fd, static_cast<off_t>(sw.map_bytes)) != 0) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    sw.present_map = mmap(nullptr, static_cast<size_t>(sw.map_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, sw.present_fd, 0);
+    if (sw.present_map == MAP_FAILED) {
+        sw.present_map = nullptr;
+        destroy_swapchain_present(sw);
+        return false;
+    }
+
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = dev.queue_family;
+    if (vkCreateCommandPool(dev.device, &pci, nullptr, &sw.present_pool) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = sw.present_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(dev.device, &cai, &sw.present_cmd) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(dev.device, &fci, nullptr, &sw.present_fence) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = sw.frame_bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(dev.device, &bci, nullptr, &sw.staging_buf) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    VkMemoryRequirements mr{};
+    vkGetBufferMemoryRequirements(dev.device, sw.staging_buf, &mr);
+    auto pick_type = [&](VkMemoryPropertyFlags want) -> u32 {
+        for (u32 t = 0; t < dev.memory.memoryTypeCount; ++t) {
+            if ((mr.memoryTypeBits & (1u << t)) && (dev.memory.memoryTypes[t].propertyFlags & want) == want) return t;
+        }
+        return ~0u;
+    };
+    u32 mem_type = pick_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mem_type == ~0u) mem_type = pick_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type == ~0u) mem_type = pick_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (mem_type == ~0u) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    sw.staging_coherent = (dev.memory.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mem_type;
+    if (vkAllocateMemory(dev.device, &mai, nullptr, &sw.staging_mem) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    if (vkBindBufferMemory(dev.device, sw.staging_buf, sw.staging_mem, 0) != VK_SUCCESS) {
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    if (vkMapMemory(dev.device, sw.staging_mem, 0, VK_WHOLE_SIZE, 0, &sw.staging_ptr) != VK_SUCCESS || !sw.staging_ptr) {
+        sw.staging_ptr = nullptr;
+        destroy_swapchain_present(sw);
+        return false;
+    }
+    return true;
+}
 
 struct ShaderModuleState {
     u64 owner_device = 0;
@@ -92,12 +240,15 @@ struct ImageState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
+    u64 swapchain_id = 0;
+    u32 swapchain_index = 0;
 };
 
 struct ImageViewState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    u64 image = 0;
 };
 
 struct FenceState {
@@ -122,12 +273,14 @@ struct RenderPassState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkRenderPass rp = VK_NULL_HANDLE;
+    VkImageLayout final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
 struct FramebufferState {
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkFramebuffer fb = VK_NULL_HANDLE;
+    u64 color_image = 0;
 };
 
 struct PipelineLayoutState {
@@ -147,6 +300,8 @@ struct CommandBufferState {
     VkDevice device = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    u64 active_fb = 0;
+    u64 active_rp = 0;
 };
 
 struct SamplerState {
@@ -428,7 +583,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (st->device != VK_NULL_HANDLE) {
                 vkDeviceWaitIdle(st->device);
                 auto owned = [dh](const auto& o) { return o.owner_device == dh; };
-                (void)swapchains.take_if(owned);
+                for (auto& sw : swapchains.take_if(owned)) destroy_swapchain_present(*sw);
                 (void)command_buffers.take_if(owned);
                 (void)descriptor_sets.take_if(owned);
                 for (auto& dp : descriptor_pools.take_if(owned)) vkDestroyDescriptorPool(dp->device, dp->pool, nullptr);
@@ -648,7 +803,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             DestroyResourceReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto st = images.get(req.handle);
-            if (!st || st->owner_device != req.device) return -1;
+            if (!st || st->owner_device != req.device || st->swapchain_id != 0) return -1;
             images.erase(req.handle);
             if (st->image != VK_NULL_HANDLE) vkDestroyImage(st->device, st->image, nullptr);
             return 0;
@@ -698,6 +853,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = ist->device;
             st->view = view;
+            st->image = req.image;
             const u64 h = image_views.insert(std::move(st));
             if (!h) {
                 vkDestroyImageView(ist->device, view, nullptr);
@@ -869,8 +1025,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             att.storeOp = static_cast<VkAttachmentStoreOp>(req.store_op);
             att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            att.initialLayout = static_cast<VkImageLayout>(req.initial_layout);
-            att.finalLayout = static_cast<VkImageLayout>(req.final_layout);
+            att.initialLayout = sanitize_layout(static_cast<VkImageLayout>(req.initial_layout));
+            att.finalLayout = sanitize_layout(static_cast<VkImageLayout>(req.final_layout));
             VkAttachmentReference cref{0, static_cast<VkImageLayout>(req.attachment_layout)};
             VkSubpassDescription sub{};
             sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -888,6 +1044,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = dev->device;
             st->rp = rp;
+            st->final_layout = att.finalLayout;
             const u64 h = render_passes.insert(std::move(st));
             if (!h) { vkDestroyRenderPass(dev->device, rp, nullptr); return -1; }
             out.resize(sizeof(u64));
@@ -926,6 +1083,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = rps->device;
             st->fb = fb;
+            st->color_image = ivs->image;
             const u64 h = framebuffers.insert(std::move(st));
             if (!h) { vkDestroyFramebuffer(rps->device, fb, nullptr); return -1; }
             out.resize(sizeof(u64));
@@ -1112,7 +1270,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = req.flags;
-            return vkBeginCommandBuffer(st->cmd, &bi) == VK_SUCCESS ? 0 : -1;
+            if (vkBeginCommandBuffer(st->cmd, &bi) != VK_SUCCESS) return -1;
+            st->active_fb = 0;
+            st->active_rp = 0;
+            return 0;
         }
         case Op::EndCommandBuffer: {
             if (in_size < sizeof(DestroyResourceReq)) return -1;
@@ -1141,6 +1302,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             bi.clearValueCount = 1;
             bi.pClearValues = &clear;
             vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+            cs->active_fb = req.framebuffer;
+            cs->active_rp = req.render_pass;
             return 0;
         }
         case Op::CmdEndRenderPass: {
@@ -1150,6 +1313,20 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.handle);
             if (!cs || cs->owner_device != req.device) return -1;
             vkCmdEndRenderPass(cs->cmd);
+            if (cs->active_fb && cs->active_rp) {
+                auto fbs = framebuffers.get(cs->active_fb);
+                auto rps = render_passes.get(cs->active_rp);
+                if (fbs && rps && fbs->color_image) {
+                    if (auto img = images.get(fbs->color_image); img && img->swapchain_id) {
+                        if (auto sw = swapchains.get(img->swapchain_id)) {
+                            if (img->swapchain_index < sw->image_layouts.size())
+                                sw->image_layouts[img->swapchain_index] = rps->final_layout;
+                        }
+                    }
+                }
+            }
+            cs->active_fb = 0;
+            cs->active_rp = 0;
             return 0;
         }
         case Op::CmdBindPipeline: {
@@ -1352,7 +1529,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (in_size < sizeof(CreateSwapchainReq)) return -1;
             CreateSwapchainReq req{};
             std::memcpy(&req, in, sizeof(req));
-            if (!req.width || !req.height || !req.image_count || req.image_count > kMaxSwapchainImages) return -1;
+            if (!req.width || !req.height || req.width > 8192 || req.height > 8192 ||
+                !req.image_count || req.image_count > kMaxSwapchainImages ||
+                !is_supported_swapchain_format(req.format) ||
+                static_cast<u64>(req.width) * req.height * 4ull > kMaxSwapchainFrameBytes)
+                return -1;
             auto dev = devices.get(req.device);
             auto surf = surfaces.get(req.surface);
             if (!dev || !surf) return -1;
@@ -1360,12 +1541,15 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto sw = std::make_shared<SwapchainState>();
             sw->owner_device = req.device;
             sw->surface = req.surface;
+            sw->hwnd = surf->hwnd;
             sw->device = dev->device;
             sw->width = req.width;
             sw->height = req.height;
             sw->format = req.format;
+            sw->image_layouts.assign(req.image_count, VK_IMAGE_LAYOUT_UNDEFINED);
 
             auto cleanup_partial = [&] {
+                destroy_swapchain_present(*sw);
                 for (u64 ih : sw->image_handles) {
                     if (auto is = images.get(ih)) {
                         images.erase(ih);
@@ -1379,6 +1563,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     }
                 }
             };
+
+            if (!init_swapchain_present(*dev, *sw)) return -1;
 
             for (u32 i = 0; i < req.image_count; ++i) {
                 VkImageCreateInfo ici{};
@@ -1452,6 +1638,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 is->owner_device = req.device;
                 is->device = dev->device;
                 is->image = img;
+                is->swapchain_index = i;
                 const u64 ih = images.insert(std::move(is));
                 if (!ih) {
                     vkDestroyImage(dev->device, img, nullptr);
@@ -1465,6 +1652,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 cleanup_partial();
                 return -1;
             }
+            for (u64 ih : sw->image_handles) {
+                if (auto is = images.get(ih)) is->swapchain_id = h;
+            }
             out.resize(sizeof(u64));
             std::memcpy(out.data(), &h, sizeof(h));
             return 0;
@@ -1477,6 +1667,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (!sw || sw->owner_device != req.device) return -1;
             swapchains.erase(req.handle);
             vkDeviceWaitIdle(sw->device);
+            destroy_swapchain_present(*sw);
             for (u64 ih : sw->image_handles) {
                 if (auto is = images.get(ih)) {
                     images.erase(ih);
@@ -1541,16 +1732,114 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto dev = devices.get(req.device);
             auto sw = swapchains.get(req.swapchain);
             if (!dev || !sw || sw->owner_device != req.device || req.image_index >= sw->image_handles.size()) return -1;
+            VkSemaphore wait_sem = VK_NULL_HANDLE;
             if (req.wait_semaphore) {
                 auto ss = semaphores.get(req.wait_semaphore);
                 if (!ss || ss->owner_device != req.device) return -1;
-                VkPipelineStageFlags stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-                VkSubmitInfo si{};
-                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                si.waitSemaphoreCount = 1;
-                si.pWaitSemaphores = &ss->semaphore;
-                si.pWaitDstStageMask = &stage;
-                if (vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return -1;
+                wait_sem = ss->semaphore;
+            }
+            auto img = images.get(sw->image_handles[req.image_index]);
+            if (!img || !sw->present_cmd || !sw->present_fence || !sw->staging_buf || !sw->staging_ptr || !sw->present_map)
+                return -1;
+            if (sw->present_inflight) {
+                if (vkGetFenceStatus(sw->device, sw->present_fence) != VK_SUCCESS) return -1;
+                sw->present_inflight = false;
+            }
+
+            if (vkResetCommandBuffer(sw->present_cmd, 0) != VK_SUCCESS) return -1;
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(sw->present_cmd, &bi) != VK_SUCCESS) return -1;
+
+            const VkImageLayout old_layout = req.image_index < sw->image_layouts.size()
+                                                 ? sw->image_layouts[req.image_index]
+                                                 : VK_IMAGE_LAYOUT_UNDEFINED;
+            VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkAccessFlags src_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
+                src_stage |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+                src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            VkImageMemoryBarrier to_src{};
+            to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_src.srcAccessMask = src_access;
+            to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_src.oldLayout = old_layout;
+            to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_src.image = img->image;
+            to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(sw->present_cmd, src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &to_src);
+
+            VkBufferImageCopy region{};
+            region.bufferOffset = 0;
+            region.bufferRowLength = 0;
+            region.bufferImageHeight = 0;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageOffset = {0, 0, 0};
+            region.imageExtent = {sw->width, sw->height, 1};
+            vkCmdCopyImageToBuffer(sw->present_cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sw->staging_buf, 1,
+                                   &region);
+
+            const bool restore_layout =
+                old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || old_layout == VK_IMAGE_LAYOUT_GENERAL;
+            if (restore_layout) {
+                VkImageMemoryBarrier back{};
+                back.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                back.newLayout = old_layout;
+                back.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                back.image = img->image;
+                back.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(sw->present_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, src_stage, 0, 0, nullptr, 0, nullptr,
+                                     1, &back);
+            }
+
+            VkBufferMemoryBarrier to_host{};
+            to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.buffer = sw->staging_buf;
+            to_host.offset = 0;
+            to_host.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(sw->present_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr,
+                                 1, &to_host, 0, nullptr);
+
+            if (vkEndCommandBuffer(sw->present_cmd) != VK_SUCCESS) return -1;
+            if (vkResetFences(sw->device, 1, &sw->present_fence) != VK_SUCCESS) return -1;
+
+            VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.waitSemaphoreCount = wait_sem ? 1u : 0u;
+            si.pWaitSemaphores = wait_sem ? &wait_sem : nullptr;
+            si.pWaitDstStageMask = wait_sem ? &wait_stage : nullptr;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &sw->present_cmd;
+            if (vkQueueSubmit(dev->queue, 1, &si, sw->present_fence) != VK_SUCCESS) return -1;
+            sw->present_inflight = true;
+            if (vkWaitForFences(sw->device, 1, &sw->present_fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return -1;
+            sw->present_inflight = false;
+
+            if (!sw->staging_coherent) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = sw->staging_mem;
+                range.offset = 0;
+                range.size = VK_WHOLE_SIZE;
+                if (vkInvalidateMappedMemoryRanges(sw->device, 1, &range) != VK_SUCCESS) return -1;
+            }
+            std::memcpy(sw->present_map, sw->staging_ptr, static_cast<size_t>(sw->frame_bytes));
+            if (req.image_index < sw->image_layouts.size()) {
+                sw->image_layouts[req.image_index] = restore_layout ? old_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             }
             return 0;
         }
@@ -1836,8 +2125,20 @@ struct VulkanDaemon final : ControlHandler, Backend {
             barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barrier.srcAccessMask = static_cast<VkAccessFlags>(req.src_access_mask);
             barrier.dstAccessMask = static_cast<VkAccessFlags>(req.dst_access_mask);
-            barrier.oldLayout = static_cast<VkImageLayout>(req.old_layout);
-            barrier.newLayout = static_cast<VkImageLayout>(req.new_layout);
+            VkPipelineStageFlags src_stage = static_cast<VkPipelineStageFlags>(req.src_stage_mask);
+            VkPipelineStageFlags dst_stage = static_cast<VkPipelineStageFlags>(req.dst_stage_mask);
+            const auto old_raw = static_cast<VkImageLayout>(req.old_layout);
+            const auto new_raw = static_cast<VkImageLayout>(req.new_layout);
+            barrier.oldLayout = sanitize_layout(old_raw);
+            barrier.newLayout = sanitize_layout(new_raw);
+            if (old_raw == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                barrier.srcAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
+                src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
+            if (new_raw == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                barrier.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
+                dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
             barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.image = img->image;
@@ -1846,9 +2147,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
             barrier.subresourceRange.levelCount = req.level_count;
             barrier.subresourceRange.baseArrayLayer = req.base_array_layer;
             barrier.subresourceRange.layerCount = req.layer_count;
-            vkCmdPipelineBarrier(cs->cmd, static_cast<VkPipelineStageFlags>(req.src_stage_mask),
-                                 static_cast<VkPipelineStageFlags>(req.dst_stage_mask), 0,
+            vkCmdPipelineBarrier(cs->cmd, src_stage, dst_stage, 0,
                                  0, nullptr, 0, nullptr, 1, &barrier);
+            if (img->swapchain_id) {
+                if (auto sw = swapchains.get(img->swapchain_id)) {
+                    if (img->swapchain_index < sw->image_layouts.size()) sw->image_layouts[img->swapchain_index] = barrier.newLayout;
+                }
+            }
             return 0;
         }
         default:
@@ -1866,6 +2171,21 @@ struct VulkanDaemon final : ControlHandler, Backend {
         }
         out_id = next_mem_id++;
         out_fd = fd;
+        return true;
+    }
+
+    bool on_swapchain_buffer(u64 device, u64 swapchain, SwapchainBufferInfo& out_info, int& out_fd) override {
+        auto sw = swapchains.get(swapchain);
+        if (!sw || sw->owner_device != device || sw->present_fd < 0 || !sw->width || !sw->height) return false;
+        int dup_fd = fcntl(sw->present_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) return false;
+        out_info.hwnd = sw->hwnd;
+        out_info.width = sw->width;
+        out_info.height = sw->height;
+        out_info.format = sw->format;
+        out_info.stride = sw->stride;
+        out_info.bytes = static_cast<u32>(sw->frame_bytes);
+        out_fd = dup_fd;
         return true;
     }
 
@@ -1929,6 +2249,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    for (auto& sw : daemon.swapchains.take_if([](const SwapchainState&) { return true; })) {
+        if (sw->device != VK_NULL_HANDLE) vkDeviceWaitIdle(sw->device);
+        destroy_swapchain_present(*sw);
+    }
     __atomic_store_n(&header->lost, 1u, __ATOMIC_RELEASE);
     wake_all(&header->completed);
     munmap(map, map_size);

@@ -16,13 +16,14 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 1;
+constexpr u32 kProtocolVersion = 2;
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
 constexpr u32 kMaxCommandBytes = 4u << 20;
 constexpr u32 kMaxQueryBytes = 64u << 10;
 constexpr u64 kMaxMemoryMapBytes = 4ull << 30;
+constexpr u64 kMaxSwapchainFrameBytes = 128ull << 20;
 constexpr u32 kEscapeMagic = 0x4B564E50;  // "PNVK"
 
 static_assert((kRingSize & (kRingSize - 1)) == 0, "kRingSize must be a power of two");
@@ -78,6 +79,7 @@ static_assert(sizeof(QueryBuffer) == 32);
 enum class ControlKind : u32 {
     MapMemoryFd = 1,
     Query = 2,
+    SwapchainBuffer = 3,
 };
 
 struct ControlHeader {
@@ -95,6 +97,17 @@ struct ControlReply {
     u32 size;      // payload bytes following this header
 };
 static_assert(sizeof(ControlReply) == 8);
+
+// Reply payload returned alongside an SCM_RIGHTS memfd for ControlKind::SwapchainBuffer.
+struct SwapchainBufferInfo {
+    u64 hwnd;
+    u32 width;
+    u32 height;
+    u32 format;
+    u32 stride;
+    u32 bytes;
+};
+static_assert(sizeof(SwapchainBufferInfo) == 32);
 
 // Wire opcodes for the command ring.
 enum class Op : u32 {

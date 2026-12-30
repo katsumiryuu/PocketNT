@@ -11,8 +11,8 @@ namespace pntvk {
 
 namespace {
 
-bool send_fd_reply(int sock_fd, u32 id, int fd) {
-    iovec iov{&id, sizeof(id)};
+bool send_fd_reply(int sock_fd, const void* payload, size_t size, int fd) {
+    iovec iov{const_cast<void*>(payload), size};
     alignas(struct cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))] = {};
     msghdr msg{};
     msg.msg_iov = &iov;
@@ -24,7 +24,7 @@ bool send_fd_reply(int sock_fd, u32 id, int fd) {
     cm->cmsg_type = SCM_RIGHTS;
     cm->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cm), &fd, sizeof(fd));
-    return sendmsg(sock_fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(id));
+    return sendmsg(sock_fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
 }
 
 bool send_query_reply(int sock_fd, i32 status, const std::vector<u8>& payload) {
@@ -67,7 +67,27 @@ int serve_control_once(int sock_fd, ControlHandler& handler) {
             (void)send(sock_fd, &zero, sizeof(zero), MSG_NOSIGNAL);
             return 1;
         }
-        const bool ok = send_fd_reply(sock_fd, id, fd);
+        const bool ok = send_fd_reply(sock_fd, &id, sizeof(id), fd);
+        ::close(fd);
+        return ok ? 1 : -1;
+    }
+
+    if (hdr.kind == ControlKind::SwapchainBuffer) {
+        SwapchainBufferInfo info{};
+        int fd = -1;
+        if (hdr.size < sizeof(GetSwapchainImagesReq)) {
+            (void)send(sock_fd, &info, sizeof(info), MSG_NOSIGNAL);
+            return 1;
+        }
+        GetSwapchainImagesReq req{};
+        std::memcpy(&req, buf.data() + sizeof(ControlHeader), sizeof(req));
+        if (!handler.on_swapchain_buffer(req.device, req.swapchain, info, fd) || fd < 0 || !info.width || !info.height) {
+            if (fd >= 0) ::close(fd);
+            info = {};
+            (void)send(sock_fd, &info, sizeof(info), MSG_NOSIGNAL);
+            return 1;
+        }
+        const bool ok = send_fd_reply(sock_fd, &info, sizeof(info), fd);
         ::close(fd);
         return ok ? 1 : -1;
     }

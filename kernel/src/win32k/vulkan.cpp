@@ -15,8 +15,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -24,6 +27,7 @@
 #include "../log.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
+#include "draw.hpp"
 #include "gpu.hpp"
 #include "window.hpp"
 
@@ -33,16 +37,48 @@ using namespace ::pntvk;
 
 namespace {
 
+struct SwapchainFb {
+    u64 device = 0;
+    u64 hwnd = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 format = 0;
+    u32 stride = 0;
+    u64 map_bytes = 0;
+    bool rgba = false;
+    int fd = -1;
+    void* ptr = nullptr;
+
+    ~SwapchainFb() {
+        if (ptr && ptr != MAP_FAILED) munmap(ptr, static_cast<size_t>(map_bytes));
+        if (fd >= 0) ::close(fd);
+    }
+};
+
 std::mutex g_vk_mu;
 int g_vk_sock = -1;
 Header* g_vk_header = nullptr;
 u64 g_vk_ring_at = 0;
+std::map<u64, std::shared_ptr<SwapchainFb>> g_vk_swapchains;
+
+bool vulkan_present_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("POCKETNT_VK_PRESENT");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool is_rgba_format(u32 fmt) {
+    return fmt == 37u || fmt == 43u;  // VK_FORMAT_R8G8B8A8_UNORM / SRGB
+}
 
 void wake_all_locked(volatile u32* word) {
     if (word) syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
 }
 
 void mark_lost_locked() {
+    g_vk_swapchains.clear();
     if (g_vk_header) {
         __atomic_store_n(&g_vk_header->lost, 1u, __ATOMIC_RELEASE);
         wake_all_locked(&g_vk_header->ready);
@@ -168,6 +204,70 @@ NTSTATUS vk_map_memory_fd(Escape& e) {
     return st::SUCCESS;
 }
 
+bool fetch_swapchain_fb_locked(u64 device, u64 swapchain) {
+    if (g_vk_sock < 0 || !device || !swapchain) return false;
+    struct {
+        ControlHeader hdr;
+        GetSwapchainImagesReq req;
+    } msg{{ControlKind::SwapchainBuffer, 0, sizeof(GetSwapchainImagesReq), 0, 0}, {device, swapchain}};
+    static_assert(sizeof(msg) == sizeof(ControlHeader) + sizeof(GetSwapchainImagesReq));
+    if (send(g_vk_sock, &msg, sizeof(msg), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(msg))) {
+        mark_lost_locked();
+        return false;
+    }
+    SwapchainBufferInfo info{};
+    std::vector<int> fds;
+    const ssize_t got = recv_fds(g_vk_sock, &info, sizeof(info), fds);
+    if (got != static_cast<ssize_t>(sizeof(info)) || fds.size() != 1 || !info.width || !info.height ||
+        info.stride < info.width * 4u || !info.bytes || info.bytes > kMaxSwapchainFrameBytes ||
+        static_cast<u64>(info.bytes) < static_cast<u64>(info.stride) * info.height) {
+        for (int fd : fds) ::close(fd);
+        if (sock_dead(g_vk_sock)) mark_lost_locked();
+        return false;
+    }
+    const u64 map_bytes = (static_cast<u64>(info.bytes) + 4095ull) & ~4095ull;
+    void* ptr = mmap(nullptr, static_cast<size_t>(map_bytes), PROT_READ, MAP_SHARED, fds[0], 0);
+    if (ptr == MAP_FAILED) {
+        ::close(fds[0]);
+        return false;
+    }
+    auto fb = std::make_shared<SwapchainFb>();
+    fb->device = device;
+    fb->hwnd = info.hwnd;
+    fb->width = info.width;
+    fb->height = info.height;
+    fb->format = info.format;
+    fb->stride = info.stride;
+    fb->map_bytes = map_bytes;
+    fb->rgba = is_rgba_format(info.format);
+    fb->fd = fds[0];
+    fb->ptr = ptr;
+    g_vk_swapchains[swapchain] = std::move(fb);
+    return true;
+}
+
+void present_to_window(const SwapchainFb& fb) {
+    if (!fb.hwnd || !fb.ptr || !fb.width || !fb.height) return;
+    UserGuard lock;
+    Window* w = window(fb.hwnd);
+    if (!w || w->dead || w->destroying) return;
+    Window* top = w->top();
+    if (!top || (top->style() & WS_MINIMIZE)) return;
+    const Rect client = w->client();
+    if (client.empty()) return;
+
+    Bitmap frame;
+    frame.width = static_cast<i32>(fb.width);
+    frame.height = static_cast<i32>(fb.height);
+    frame.dib_bits = reinterpret_cast<u64>(fb.ptr);
+    frame.dib_stride = fb.stride;
+    const Rect from{0, 0, frame.width, frame.height};
+    const Rect to{0, 0, client.width(), client.height()};
+    const u64 h = window_dc(w, false);
+    if (auto d = dc_get(h)) put_frame(*d, to, frame, from, fb.rgba);
+    release_dc(h);
+}
+
 NTSTATUS vk_query(Escape& e) {
     if (!e.p) return st::INVALID_PARAMETER;
     auto* qb = gp<QueryBuffer>(e.p);
@@ -175,46 +275,99 @@ NTSTATUS vk_query(Escape& e) {
     if (qb->in_size && !qb->in_ptr) return st::INVALID_PARAMETER;
     if (qb->out_size && !qb->out_ptr) return st::INVALID_PARAMETER;
 
-    std::lock_guard lk(g_vk_mu);
-    if (g_vk_sock < 0 || sock_dead(g_vk_sock)) {
-        mark_lost_locked();
-        return st::UNSUCCESSFUL;
-    }
-
+    const Op op = static_cast<Op>(qb->op);
     std::vector<u8> send_buf(sizeof(ControlHeader) + qb->in_size);
     ControlHeader hdr{ControlKind::Query, qb->op, qb->in_size, e.a, 0};
     std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
 
-    if (send(g_vk_sock, send_buf.data(), send_buf.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(send_buf.size())) {
-        mark_lost_locked();
-        return st::UNSUCCESSFUL;
-    }
+    std::shared_ptr<SwapchainFb> to_present;
+    NTSTATUS status = st::SUCCESS;
+    {
+        std::lock_guard lk(g_vk_mu);
+        if (g_vk_sock < 0 || sock_dead(g_vk_sock)) {
+            mark_lost_locked();
+            return st::UNSUCCESSFUL;
+        }
+        if (send(g_vk_sock, send_buf.data(), send_buf.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(send_buf.size())) {
+            mark_lost_locked();
+            return st::UNSUCCESSFUL;
+        }
 
-    std::vector<u8> recv_buf(sizeof(ControlReply) + qb->out_size);
-    ssize_t got = -1;
-    do {
-        got = recv(g_vk_sock, recv_buf.data(), recv_buf.size(), 0);
-    } while (got < 0 && errno == EINTR);
-    if (got < static_cast<ssize_t>(sizeof(ControlReply))) {
-        mark_lost_locked();
-        return st::UNSUCCESSFUL;
-    }
+        std::vector<u8> recv_buf(sizeof(ControlReply) + qb->out_size);
+        ssize_t got = -1;
+        do {
+            got = recv(g_vk_sock, recv_buf.data(), recv_buf.size(), 0);
+        } while (got < 0 && errno == EINTR);
+        if (got < static_cast<ssize_t>(sizeof(ControlReply))) {
+            mark_lost_locked();
+            return st::UNSUCCESSFUL;
+        }
 
-    ControlReply reply{};
-    std::memcpy(&reply, recv_buf.data(), sizeof(reply));
-    if (reply.status < 0) {
-        qb->bytes_written = 0;
-        return st::UNSUCCESSFUL;
+        ControlReply reply{};
+        std::memcpy(&reply, recv_buf.data(), sizeof(reply));
+        if (reply.status < 0) {
+            qb->bytes_written = 0;
+            return st::UNSUCCESSFUL;
+        }
+        const u32 avail = static_cast<u32>(got - static_cast<ssize_t>(sizeof(ControlReply)));
+        if (reply.size > avail || reply.size > qb->out_size) {
+            qb->bytes_written = 0;
+            return st::BUFFER_OVERFLOW;
+        }
+        if (reply.size) std::memcpy(gp<void>(qb->out_ptr), recv_buf.data() + sizeof(ControlReply), reply.size);
+        qb->bytes_written = reply.size;
+
+        if (op == Op::CreateSwapchain && qb->in_size >= sizeof(CreateSwapchainReq) && reply.size >= sizeof(u64) &&
+            vulkan_present_enabled()) {
+            CreateSwapchainReq req{};
+            u64 sw_handle = 0;
+            std::memcpy(&req, send_buf.data() + sizeof(ControlHeader), sizeof(req));
+            std::memcpy(&sw_handle, recv_buf.data() + sizeof(ControlReply), sizeof(sw_handle));
+            if (sw_handle && !fetch_swapchain_fb_locked(req.device, sw_handle)) {
+                logf("[vulkan] failed to map swapchain present buffer (%ux%u)", req.width, req.height);
+                // Clean up the daemon swapchain so callers don't leak it on failure.
+                if (g_vk_sock >= 0) {
+                    struct {
+                        ControlHeader hdr;
+                        DestroyResourceReq req;
+                    } dmsg{{ControlKind::Query, static_cast<u32>(Op::DestroySwapchain), sizeof(DestroyResourceReq), 0, 0},
+                           {req.device, sw_handle}};
+                    if (send(g_vk_sock, &dmsg, sizeof(dmsg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(dmsg))) {
+                        ControlReply dreply{};
+                        ssize_t dg = -1;
+                        do {
+                            dg = recv(g_vk_sock, &dreply, sizeof(dreply), 0);
+                        } while (dg < 0 && errno == EINTR);
+                        if (dg < static_cast<ssize_t>(sizeof(dreply))) mark_lost_locked();
+                    } else {
+                        mark_lost_locked();
+                    }
+                }
+                qb->bytes_written = 0;
+                return st::UNSUCCESSFUL;
+            }
+        } else if (op == Op::DestroySwapchain && qb->in_size >= sizeof(DestroyResourceReq)) {
+            DestroyResourceReq req{};
+            std::memcpy(&req, send_buf.data() + sizeof(ControlHeader), sizeof(req));
+            g_vk_swapchains.erase(req.handle);
+        } else if (op == Op::DestroyDevice && qb->in_size >= sizeof(u64)) {
+            u64 dev = 0;
+            std::memcpy(&dev, send_buf.data() + sizeof(ControlHeader), sizeof(dev));
+            for (auto it = g_vk_swapchains.begin(); it != g_vk_swapchains.end();) {
+                if (it->second->device == dev) it = g_vk_swapchains.erase(it);
+                else ++it;
+            }
+        } else if (op == Op::QueuePresent && qb->in_size >= sizeof(QueuePresentReq) && vulkan_present_enabled()) {
+            QueuePresentReq req{};
+            std::memcpy(&req, send_buf.data() + sizeof(ControlHeader), sizeof(req));
+            if (auto it = g_vk_swapchains.find(req.swapchain); it != g_vk_swapchains.end()) {
+                to_present = it->second;
+            }
+        }
     }
-    const u32 avail = static_cast<u32>(got - static_cast<ssize_t>(sizeof(ControlReply)));
-    if (reply.size > avail || reply.size > qb->out_size) {
-        qb->bytes_written = 0;
-        return st::BUFFER_OVERFLOW;
-    }
-    if (reply.size) std::memcpy(gp<void>(qb->out_ptr), recv_buf.data() + sizeof(ControlReply), reply.size);
-    qb->bytes_written = reply.size;
-    return st::SUCCESS;
+    if (to_present) present_to_window(*to_present);
+    return status;
 }
 
 }  // namespace
