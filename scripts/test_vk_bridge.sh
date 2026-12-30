@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Native Linux integration test. Uses a Vulkan ICD (e.g. lavapipe), no Android device.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out="$PWD/build/vk-test"
+mkdir -p "$out/include"
+inc=()
+if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+    ./scripts/vk_test_headers.sh "$ANDROID_NDK_HOME"
+    inc=(-I"$out/include")
+fi
+cxx=( "${CXX:-g++}" -std=c++20 -O1 -g -pthread "${inc[@]}" )
+"${cxx[@]}" -D_WIN64 -Itests/vulkan/shim -c tests/vulkan/transport.cpp -o "$out/transport.o"
+"${cxx[@]}" tests/vulkan/daemon.cpp driver/vulkan/{daemon_loop,server_dispatch,icd_client,triangle}.cpp \
+    "$out/transport.o" tests/guest/src/vk_modern.cpp -l:libvulkan.so.1 -o "$out/vk_modern"
+timeout 45 "$out/vk_modern"

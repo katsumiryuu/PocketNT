@@ -1,0 +1,9 @@
+feature negotiation and guards: ok
+timeline timeout, wait-any and cross-thread signal: ok
+legacy timeline array submit: ok
+query availability, stride and range guards: ok
+barrier2 memory, buffer, image and events: ok
+submit2 batches and arrays: ok
+timestamp copy and occlusion readback: ok
+queue progress and stale handles: ok
+[exit 0]

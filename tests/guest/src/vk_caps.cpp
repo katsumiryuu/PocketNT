@@ -280,12 +280,11 @@ int main() {
     uint32_t de_n = 0;
     ExtensionProps dev_exts[16]{};
     const bool de_enum_ok = call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, nullptr) == VK_SUCCESS &&
-                            (de_n == 1 || de_n == 2) &&
+                            (de_n >= 1 && de_n <= 6) &&
                             call_rc("vkEnumerateDeviceExtensionProperties", pd, nullptr, &de_n, dev_exts) == VK_SUCCESS;
     const bool has_sdp_ext = de_enum_ok && has_ext(dev_exts, de_n, "VK_KHR_shader_draw_parameters");
     const bool de_ok = de_enum_ok &&
                        has_ext(dev_exts, de_n, "VK_KHR_swapchain") &&
-                       (de_n == 1 || has_sdp_ext) &&
                        !has_ext(dev_exts, de_n, "VK_EXT_robustness2");
     check("dev exts honest", de_ok);
 
@@ -357,15 +356,19 @@ int main() {
     gf2.val.sType = 1000059000u; gf2.val.pNext = &q_vk11.val;
     call_void("vkGetPhysicalDeviceFeatures", pd, &f1);
     call_void("vkGetPhysicalDeviceFeatures2KHR", pd, &gf2.val);
-    const bool excluded_clear = !f1.f[3] && !f1.f[4] && !f1.f[5] && !f1.f[10] && !f1.f[11] && !f1.f[13] && !f1.f[23] && !f1.f[44];
+    const bool excluded_clear = !f1.f[3] && !f1.f[4] && !f1.f[5] && !f1.f[10] && !f1.f[11] && !f1.f[13] && !f1.f[44];
     check("features2 match+masked", excluded_clear && std::memcmp(&f1, &gf2.val.features, sizeof(f1)) == 0);
 
     bool vk11_clean = true;
     for (int i = 0; i < 11; ++i) if (q_vk11.val.fields[i] != 0) vk11_clean = false;
-    bool vk12_clean = true;
-    for (int i = 0; i < 47; ++i) if (q_vk12.val.fields[i] != 0) vk12_clean = false;
-    bool vk13_clean = true;
-    for (int i = 0; i < 15; ++i) if (q_vk13.val.fields[i] != 0) vk13_clean = false;
+    auto advertised = [&](const char* name) { return has_ext(dev_exts, de_n, name); };
+    bool vk12_clean = (q_vk12.val.fields[36] == advertised("VK_EXT_host_query_reset")) &&
+                      (q_vk12.val.fields[37] == advertised("VK_KHR_timeline_semaphore")) &&
+                      (q_vk12.val.fields[41] == advertised("VK_KHR_vulkan_memory_model")) &&
+                      (q_vk12.val.fields[41] || (!q_vk12.val.fields[42] && !q_vk12.val.fields[43]));
+    for (int i = 0; i < 47; ++i) if (i != 36 && i != 37 && (i < 41 || i > 43) && q_vk12.val.fields[i] != 0) vk12_clean = false;
+    bool vk13_clean = q_vk13.val.fields[9] == advertised("VK_KHR_synchronization2");
+    for (int i = 0; i < 15; ++i) if (i != 9 && q_vk13.val.fields[i] != 0) vk13_clean = false;
     bool r2_clean = true;
     for (int i = 0; i < 3; ++i) if (q_r2.val.fields[i] != 0) r2_clean = false;
     const bool sdp_consistent = (q_vk11.val.fields[11] == q_sdp.val.shaderDrawParameters) &&
@@ -401,7 +404,8 @@ int main() {
     uint32_t gfx_q = 0xFFFFFFFFu;
     bool queues_audited = qn_get > 0;
     for (uint32_t i = 0; i < qn_get; ++i) {
-        if ((qfs[i].qf.flags & ~0x5u) != 0 || qfs[i].qf.count != 1u || qfs[i].qf.ts_bits != 0u) queues_audited = false;
+        if ((qfs[i].qf.flags & ~0x5u) != 0 || qfs[i].qf.count != 1u || (qfs[i].qf.ts_bits &&
+            (!(qfs[i].qf.flags & 1u) || qfs[i].qf.ts_bits < 36u || qfs[i].qf.ts_bits > 64u || p1.limits.timestampPeriod <= 0))) queues_audited = false;
         if ((qfs[i].qf.flags & 1u) && qfs[i].qf.count > 0 && gfx_q == 0xFFFFFFFFu) gfx_q = i;
     }
     check("queues2 graphics", qn_get > 0 && gfx_q != 0xFFFFFFFFu);
@@ -444,7 +448,7 @@ int main() {
     check("reject vk11 pNext feat", call_rc("vkCreateDevice", pd, &di_vk11, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
     Vk12Features vk12_f{51, nullptr, {}};
-    vk12_f.fields[37] = 1;  // timelineSemaphore (unsupported)
+    vk12_f.fields[38] = 1;  // bufferDeviceAddress (unsupported)
     DevInfo di_vk12{3, &vk12_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
     check("reject vk12 pNext feat", call_rc("vkCreateDevice", pd, &di_vk12, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 

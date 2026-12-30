@@ -142,6 +142,19 @@ if command -v zig >/dev/null; then
     guest gl_old -lopengl32 -lgdi32 -luser32
     guest gl_new -lopengl32 -lgdi32 -luser32
     guest vk_draw
+    guest vk_present -luser32 -lgdi32
+    guest vk_sync -luser32 -lgdi32
+    guest vk_caps -luser32 -lgdi32
+    guest vk_indirect
+    if [[ " ${names[*]} " == *" vk_modern "* ]]; then
+        # The test uses the NDK Vulkan ABI as an independent reference for all guest widths.
+        ndk=${ANDROID_NDK_HOME:-}
+        if [[ -z "$ndk" ]]; then
+            ndk="$(ls -d "$HOME"/Library/Android/sdk/ndk/* "$HOME"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
+        fi
+        ./scripts/vk_test_headers.sh "$ndk"
+        guest vk_modern -Ibuild/vk-test/include -std=c++20
+    fi
     guest workgroup -lnetapi32
     guest clock -lapi-ms-win-core-realtime-l1-1-1
     guest times
