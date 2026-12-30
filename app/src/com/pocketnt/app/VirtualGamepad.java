@@ -488,7 +488,8 @@ final class VirtualGamepad {
         private final boolean isLeft;
         private int activePointer = -1;
         private float knobX, knobY;
-        private Shader baseGrad;
+        private Shader baseGrad, knobIdleGrad, knobOnGrad;
+        private float cachedKnobR;
 
         StickCluster(Context ctx, String id, float baseW, float baseH, float x, float y, boolean isLeft) {
             super(ctx, id, baseW, baseH, x, y);
@@ -514,6 +515,11 @@ final class VirtualGamepad {
                     new int[] {0x40101218, 0x802B303A, 0xB3161A20},
                     new float[] {0f, 0.72f, 1f},
                     Shader.TileMode.CLAMP);
+            cachedKnobR = r * 0.36f;
+            knobIdleGrad = new RadialGradient(-cachedKnobR * 0.18f, -cachedKnobR * 0.22f, cachedKnobR * 1.15f,
+                    0xB88E94A0, 0xA0484E58, Shader.TileMode.CLAMP);
+            knobOnGrad = new RadialGradient(-cachedKnobR * 0.18f, -cachedKnobR * 0.22f, cachedKnobR * 1.15f,
+                    0xE6B8BEC8, 0xD05A6270, Shader.TileMode.CLAMP);
         }
 
         private void setAxes(int x, int y) {
@@ -590,7 +596,7 @@ final class VirtualGamepad {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
             float baseR = Math.min(cx, cy) - dp(2);
             float travelR = Math.min(cx, cy) * 0.56f;
-            float knobR = baseR * 0.36f;
+            float knobR = cachedKnobR;
 
             fillPaint.setShader(baseGrad);
             canvas.drawCircle(cx, cy, baseR, fillPaint);
@@ -600,15 +606,15 @@ final class VirtualGamepad {
             canvas.drawCircle(cx, cy, baseR, linePaint);
 
             float kx = cx + knobX * travelR, ky = cy + knobY * travelR;
-            int topC = active() ? 0xE6B8BEC8 : 0xB88E94A0;
-            int botC = active() ? 0xD05A6270 : 0xA0484E58;
-            fillPaint.setShader(new RadialGradient(kx - knobR * 0.18f, ky - knobR * 0.22f, knobR * 1.15f,
-                    topC, botC, Shader.TileMode.CLAMP));
-            canvas.drawCircle(kx, ky, knobR, fillPaint);
+            canvas.save();
+            canvas.translate(kx, ky);
+            fillPaint.setShader(active() ? knobOnGrad : knobIdleGrad);
+            canvas.drawCircle(0f, 0f, knobR, fillPaint);
             fillPaint.setShader(null);
             linePaint.setColor(active() ? 0xCCFFFFFF : 0x44FFFFFF);
             linePaint.setStrokeWidth(dp(1f));
-            canvas.drawCircle(kx, ky, knobR, linePaint);
+            canvas.drawCircle(0f, 0f, knobR, linePaint);
+            canvas.restore();
         }
     }
 
@@ -758,23 +764,40 @@ final class VirtualGamepad {
             }
         }
 
+        private final Shader[] idleFace = new Shader[4];
+        private final Shader[] onFace = new Shader[4];
+        private static final int[] ACCENTS = {0xFFEAB308, 0xFF3B82F6, 0xFFEF4444, 0xFF22C55E};
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            float cx = w / 2f, cy = h / 2f;
+            float s = Math.min(w, h);
+            float off = s * 0.30f;
+            float r = Math.max(1f, s * 0.18f);
+            float[] fx = {cx, cx - off, cx + off, cx};
+            float[] fy = {cy - off, cy, cy, cy + off};
+            for (int i = 0; i < 4; i++) {
+                idleFace[i] = new RadialGradient(fx[i], fy[i] - r * 0.25f, r * 1.25f,
+                        FILL_TOP_IDLE, FILL_BOT_IDLE, Shader.TileMode.CLAMP);
+                onFace[i] = new RadialGradient(fx[i], fy[i] - r * 0.25f, r * 1.25f,
+                        (ACCENTS[i] & 0x00FFFFFF) | 0xD8000000, 0xCC181C24, Shader.TileMode.CLAMP);
+            }
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
             float off = offset();
             float r = radius();
             textPaint.setTextSize(r * 0.88f);
-            drawFace(canvas, cx, cy - off, r, "Y", 0xFFEAB308, (held & BTN_Y) != 0);
-            drawFace(canvas, cx - off, cy, r, "X", 0xFF3B82F6, (held & BTN_X) != 0);
-            drawFace(canvas, cx + off, cy, r, "B", 0xFFEF4444, (held & BTN_B) != 0);
-            drawFace(canvas, cx, cy + off, r, "A", 0xFF22C55E, (held & BTN_A) != 0);
+            drawFace(canvas, 0, cx, cy - off, r, "Y", (held & BTN_Y) != 0);
+            drawFace(canvas, 1, cx - off, cy, r, "X", (held & BTN_X) != 0);
+            drawFace(canvas, 2, cx + off, cy, r, "B", (held & BTN_B) != 0);
+            drawFace(canvas, 3, cx, cy + off, r, "A", (held & BTN_A) != 0);
         }
 
-        private void drawFace(Canvas canvas, float cx, float cy, float r, String label, int accent, boolean down) {
-            fillPaint.setShader(new RadialGradient(cx, cy - r * 0.25f, r * 1.25f,
-                    down ? (accent & 0x00FFFFFF) | 0xD8000000 : FILL_TOP_IDLE,
-                    down ? 0xCC181C24 : FILL_BOT_IDLE,
-                    Shader.TileMode.CLAMP));
+        private void drawFace(Canvas canvas, int idx, float cx, float cy, float r, String label, boolean down) {
+            fillPaint.setShader(down ? onFace[idx] : idleFace[idx]);
             canvas.drawCircle(cx, cy, r, fillPaint);
             fillPaint.setShader(null);
             linePaint.setColor(moving ? STROKE_MOVE : (down ? 0xEEFFFFFF : 0x55FFFFFF));

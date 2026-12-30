@@ -119,6 +119,7 @@ final class Link {
 
     private ByteBuffer sharedBytes;
     private final Bitmap[] pool = new Bitmap[POOL];
+    private final Canvas[] canvases = new Canvas[POOL];
     private final Rect[] changedSince = {new Rect(), new Rect(), new Rect()};
     private int curIdx;
     private volatile Bitmap frame;
@@ -277,6 +278,7 @@ final class Link {
         strideBytes = v[2];
         for (int i = 0; i < POOL; i++) {
             pool[i] = blank(frameW, frameH);
+            canvases[i] = new Canvas(pool[i]);
             changedSince[i].setEmpty();
         }
         curIdx = 0;
@@ -446,15 +448,17 @@ final class Link {
             send("g");
         } else {
             Rect stale = changedSince[nextIdx];
+            Canvas c = canvases[nextIdx];
             if (!stale.isEmpty() && !changed.contains(stale)) {
-                Canvas rest = new Canvas(target);
-                rest.clipRect(stale);
-                rest.clipOutRect(changed);
-                rest.drawBitmap(pool[curIdx], 0, 0, SRC_PAINT);
+                c.save();
+                c.clipRect(stale);
+                c.clipOutRect(changed);
+                c.drawBitmap(pool[curIdx], 0, 0, SRC_PAINT);
+                c.restore();
             }
             if (patch == null || patch.getWidth() != w || patch.getHeight() != h) patch = blank(w, h);
             patch.copyPixelsFromBuffer(patchBytes);
-            new Canvas(target).drawBitmap(patch, x, y, SRC_PAINT);
+            c.drawBitmap(patch, x, y, SRC_PAINT);
         }
 
         changedSince[nextIdx].setEmpty();

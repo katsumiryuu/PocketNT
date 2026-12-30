@@ -233,6 +233,19 @@ void copy_window(Window* w, const Rect& r0) {
                     size_t(r.width()) * 4);
 }
 
+void copy_window_rgba(Window* w, const Rect& r0) {
+    const Rect wr = w->rect();
+    Rect r = intersect(r0, Rect{wr.left, wr.top, wr.left + w->surf_w, wr.top + w->surf_h});
+    if (r.empty()) return;
+    u32* out = frame_pixels();
+    if (r.left == 0 && r.width() == g_to.w && wr.left == 0 && w->surf_w == g_to.w) {
+        swap_rb_row(out + size_t(r.top) * g_to.w, w->surf + size_t(r.top - wr.top) * w->surf_w, r.height() * g_to.w, 0xFF000000);
+        return;
+    }
+    for (i32 y = r.top; y < r.bottom; ++y)
+        swap_rb_row(out + size_t(y) * g_to.w + r.left, w->surf + size_t(y - wr.top) * w->surf_w + (r.left - wr.left), r.width(), 0xFF000000);
+}
+
 // Where a window's frame extends into its client area it is behind what the program drew, whose
 // colours are multiplied by alpha.
 void show_glass(Window* w, const Rect& r0) {
@@ -457,10 +470,33 @@ bool awaits_picture(Window* w) {
     return blank;
 }
 
-void compose(const Rect& dirty) {
+void swap_frame_rect(u32* px, i32 stride, const Rect& r) {
+    if (r.empty()) return;
+    if (r.left == 0 && r.width() == stride) {
+        swap_rb_row(px + size_t(r.top) * stride, px + size_t(r.top) * stride, r.height() * stride, 0xFF000000);
+        return;
+    }
+    for (i32 y = r.top; y < r.bottom; ++y) {
+        u32* row = px + size_t(y) * stride + r.left;
+        swap_rb_row(row, row, r.width(), 0xFF000000);
+    }
+}
+
+void compose(const Rect& dirty, bool to_rgba = false) {
     Rects left{dirty};
+    Rects need_swap;
+    if (to_rgba) need_swap.push_back(dirty);
+    Rect caret_r;
+    const bool has_caret = to_rgba && ready() && caret_position(caret_r);
     struct Later { Window* w; Rects r; Rect frame; };
     std::vector<Later> later;
+    auto overlaps_deferred = [&](const Rect& r) {
+        if (has_caret && !intersect(r, caret_r).empty()) return true;
+        for (const auto& l : later)
+            for (const Rect& lr : l.r)
+                if (!intersect(r, lr).empty()) return true;
+        return false;
+    };
     if (ready()) {
         Window* mode_full = nullptr;
         if (!g_to.view && display().mode_pid) {
@@ -502,19 +538,32 @@ void compose(const Rect& dirty) {
                 later.push_back({w, mine, {}});
                 continue;
             }
+            const bool direct_ok = to_rgba && !w->overlays && glass_region(w).empty();
             for (const Rect& r : mine) {
-                opaque_window(w, r);
+                if (direct_ok && !overlaps_deferred(r)) {
+                    copy_window_rgba(w, r);
+                    subtract(need_swap, r);
+                } else {
+                    opaque_window(w, r);
+                }
                 subtract(left, r);
             }
         }
     }
     const u32* bg = g_to.view ? nullptr : reinterpret_cast<const u32*>(display().background);
-    for (const Rect& r : left)
+    for (const Rect& r : left) {
+        const bool direct_bg = to_rgba && !overlaps_deferred(r);
         for (i32 y = r.top; y < r.bottom; ++y) {
             u32* to = frame_pixels() + size_t(y) * g_to.w;
-            if (bg) std::memcpy(to + r.left, bg + size_t(y) * g_to.w + r.left, size_t(r.width()) * 4);
-            else std::fill(to + r.left, to + r.right, 0x00202020);
+            if (bg) {
+                if (direct_bg) swap_rb_row(to + r.left, bg + size_t(y) * g_to.w + r.left, r.width(), 0xFF000000);
+                else std::memcpy(to + r.left, bg + size_t(y) * g_to.w + r.left, size_t(r.width()) * 4);
+            } else {
+                std::fill(to + r.left, to + r.right, direct_bg ? 0xFF202020 : 0x00202020);
+            }
         }
+        if (direct_bg) subtract(need_swap, r);
+    }
     for (size_t i = later.size(); i-- > 0;)
         for (const Rect& r : later[i].r) {
             if (!later[i].frame.empty()) {
@@ -525,13 +574,8 @@ void compose(const Rect& dirty) {
             if (later[i].w->overlays) lay_over(later[i].w, r);
         }
     if (ready()) draw_caret(frame_pixels(), g_to.w, g_to.h, dirty);
-}
-
-void swap_frame_rect(u32* px, i32 stride, const Rect& r) {
-    for (i32 y = r.top; y < r.bottom; ++y) {
-        u32* row = px + size_t(y) * stride + r.left;
-        swap_rb_row(row, row, r.width(), 0xFF000000);
-    }
+    if (to_rgba)
+        for (const Rect& r : need_swap) swap_frame_rect(frame_pixels(), g_to.w, r);
 }
 
 void write_bmp(const std::string& path) {
@@ -919,8 +963,7 @@ i64 now_us() {
                 if (c->frame && !part.empty()) {
                     g_to = {reinterpret_cast<u32*>(c->frame + kFrameHeader), c->frame_w, c->frame_h, c->view};
                     c->drawn.before(g_to.pixels, g_to.w, g_to.h, c->view, part);
-                    compose(part);
-                    if (!path) swap_frame_rect(g_to.pixels, g_to.w, part);
+                    compose(part, !path);
                     if (c->drawn.after(g_to.pixels, g_to.w)) ev->notify_all();
                     own[c.get()].push_back(changed(*c, part));
                 }
@@ -958,8 +1001,7 @@ i64 now_us() {
                     if (dirty.right >= work.right - 1) dirty.right = g_w;
                 }
                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
-                compose(dirty);
-                if (!path) swap_frame_rect(g_to.pixels, g_w, dirty);
+                compose(dirty, !path);
                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
             }
         }
@@ -1087,9 +1129,11 @@ i64 now_us() {
         } else if (display().theme == 2 && (loader < 0 || kill(loader, 0) != 0)) {
             display().theme = 3;
         }
-        // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-        if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
-        else if (held) ::usleep(1000);  // not at once again for each thing that a program draws
+        // At most about 120 frames a second; avoid adding a forced 1 ms stall when composing already ran over budget.
+        if (!dirty.empty()) {
+            if (const i64 wait_us = 8000 - (now_us() - began); wait_us > 0)
+                ::usleep(static_cast<useconds_t>(std::min<i64>(wait_us, 8000)));
+        } else if (held) ::usleep(1000);  // not at once again for each thing that a program draws
         const u64 most = display().theme == 2 || display().services == 2 || logon > 0 || scheduler > 0 || manager > 0 || present > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250;
         ev->wait(seen, blank ? std::min(blank, most) : most);
     }
