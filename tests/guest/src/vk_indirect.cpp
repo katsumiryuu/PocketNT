@@ -173,6 +173,12 @@ struct Submit {
     uint32_t type; const void* next; uint32_t waits; const H* wait; const uint32_t* stage; uint32_t commands; const Handle* command;
     uint32_t signals; const H* signal;
 };
+struct ImageBarrier {
+    uint32_t type; const void* next;
+    uint32_t src_access, dst_access, old_layout, new_layout, src_family, dst_family;
+    H image;
+    uint32_t aspect, mip, mips, layer, layers;
+};
 struct ImageCopy { uint64_t offset; uint32_t row, rows, aspect, mip, layer, layers; int32_t x, y, z; uint32_t width, height, depth; };
 
 static Fn(WINAPI* g_proc)(Handle, const char*);
@@ -280,7 +286,7 @@ struct RenderCtx {
         ViewInfo vi{15, nullptr, 0, image, 1, kFmtRgba, {}, 1, 0, 1, 0, 1};
         if (call_rc("vkCreateImageView", dev, &vi, nullptr, &view) != 0) return false;
 
-        Attachment att{0, kFmtRgba, 1, 1, 0, 2, 1, 0, 6};  // CLEAR -> TRANSFER_SRC_OPTIMAL
+        Attachment att{0, kFmtRgba, 1, 1, 0, 2, 1, 0, 2};  // CLEAR -> COLOR_ATTACHMENT_OPTIMAL
         Reference ref{0, 2};
         Subpass sub{0, 0, 0, nullptr, 1, &ref, nullptr, nullptr, 0, nullptr};
         PassInfo rpi{38, nullptr, 0, 1, &att, 1, &sub, 0, nullptr};
@@ -331,6 +337,9 @@ struct RenderCtx {
         call_void("vkCmdBindPipeline", cmd, 0u, pipeline);
         draw_fn();
         call_void("vkCmdEndRenderPass", cmd);
+        // Order color writes before transfer reads and perform the layout transition explicitly.
+        ImageBarrier barrier{45, nullptr, 0x100, 0x800, 2, 6, ~0u, ~0u, image, 1, 0, 1, 0, 1};
+        call_void("vkCmdPipelineBarrier", cmd, 0x400u, 0x1000u, 0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
         ImageCopy copy{0, 0, 0, 1, 0, 0, 1, 0, 0, 0, kSize, kSize, 1};
         call_void("vkCmdCopyImageToBuffer", cmd, image, 6u, read_buf, 1u, &copy);
         if (call_rc("vkEndCommandBuffer", cmd) != 0) return false;
