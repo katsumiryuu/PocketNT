@@ -88,15 +88,21 @@ u64 next_template=1;
 VkResult VKAPI_CALL pnt_vkCreateDescriptorUpdateTemplate(void* d,const TemplateAbi* ci,const void*,u64* out) {
     if (!d || !out || !ci || ci->type!=1000085000 || ci->next || ci->kind || ci->flags ||
         !ci->layout || !ci->count || ci->count>256 || !ci->entries) return VK_ERROR_FEATURE_NOT_PRESENT;
+    wire::Writer w;
+    w.put(wire::TemplateCheck{handle_of(d),ci->layout,0,ci->count,0});
     for (u32 i=0;i<ci->count;++i) {
         const auto& e=ci->entries[i];
         const size_t bytes=e.type==4 || e.type==5 ? 8 : 24;
         if (e.type>10 || !e.count || e.count>65536 || e.element>~0u-e.count || e.offset>SIZE_MAX-bytes ||
             (e.count>1 && e.stride>(SIZE_MAX-e.offset-bytes)/(e.count-1))) return VK_ERROR_INITIALIZATION_FAILED;
+        w.put(wire::TemplateBinding{e.binding,e.element,e.count,e.type});
     }
+    if (rpc(pntvk::Op::TemplateCheck,w)) return VK_ERROR_INITIALIZATION_FAILED;
     std::lock_guard lock(template_mu);
     *out=next_template++;
-    static_cast<DispatchableObject*>(d)->templates[*out].assign(ci->entries,ci->entries+ci->count);
+    auto& t=static_cast<DispatchableObject*>(d)->templates[*out];
+    t.layout=ci->layout;
+    t.entries.assign(ci->entries,ci->entries+ci->count);
     return VK_SUCCESS;
 }
 void VKAPI_CALL pnt_vkDestroyDescriptorUpdateTemplate(void* d,u64 id,const void*) {
@@ -105,14 +111,15 @@ void VKAPI_CALL pnt_vkDestroyDescriptorUpdateTemplate(void* d,u64 id,const void*
 }
 void VKAPI_CALL pnt_vkUpdateDescriptorSetWithTemplate(void* d,u64 set,u64 id,const void* data) {
     if (!d || !data || !set) return;
-    std::vector<TemplateEntry> entries;
+    GuestTemplate t;
     {
         std::lock_guard lock(template_mu);
         auto& table=static_cast<DispatchableObject*>(d)->templates;
         auto it=table.find(id);
         if (it==table.end()) return;
-        entries=it->second;
+        t=it->second;
     }
-    for (const auto& e:entries) for (u32 j=0;j<e.count;++j)
+    if (single_rpc(pntvk::Op::TemplateCheck,wire::TemplateCheck{handle_of(d),t.layout,set,0,0})) return;
+    for (const auto& e:t.entries) for (u32 j=0;j<e.count;++j)
         write_element(d,set,e.binding,e.element+j,e.type,static_cast<const unsigned char*>(data)+e.offset+j*e.stride);
 }

@@ -74,6 +74,7 @@ using pntvk::u64;
 
 struct TemplateEntry { u32 binding, element, count, type; size_t offset, stride; };
 static_assert(sizeof(TemplateEntry)==(sizeof(void*)==8 ? 32 : 24));
+struct GuestTemplate { u64 layout; std::vector<TemplateEntry> entries; };
 struct DispatchableObject {
     uintptr_t loader_magic = kIcdMagic;
     u64 enabled = 0;
@@ -81,7 +82,7 @@ struct DispatchableObject {
     uint64_t remote_handle = 0;
     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
     uint32_t queue_family = 0;  // graphics/present queue family chosen at vkCreateDevice
-    std::unordered_map<u64,std::vector<TemplateEntry>> templates;
+    std::unordered_map<u64,GuestTemplate> templates;
     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
 };
 

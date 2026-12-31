@@ -45,6 +45,9 @@ struct Transfer {
     u32 op, src_layout, dst_layout, filter, value[4];
 };
 static_assert(sizeof(Transfer)==80);
+struct TemplateCheck { u64 device, layout, set; u32 count, reserved; };
+struct TemplateBinding { u32 binding, element, count, type; };
+static_assert(sizeof(TemplateCheck)==32 && sizeof(TemplateBinding)==16);
 struct DescriptorBatch { u64 device, pool; u32 count, release; };
 struct DescriptorCopy { u64 device, src, dst; u32 sb, si, db, di, count, reserved; };
 static_assert(sizeof(DescriptorBatch)==24 && sizeof(DescriptorCopy)==48);

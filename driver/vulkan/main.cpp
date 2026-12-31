@@ -2169,7 +2169,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto buf = buffers.get(req.dst_buffer);
             if (!cs || !im || !buf) return -1;
             if (cs->owner_device != req.device || im->owner_device != req.device || buf->owner_device != req.device) return -1;
-            if (!req.width || !req.height || !req.depth) return -1;
+            if (!req.width || !req.height || !req.depth || !cs->recording || cs->inside() ||
+                !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+                im->samples!=1 || req.buffer_offset>=buf->size || req.mip_level>=im->levels || !req.layer_count ||
+                req.base_layer>=im->layers || req.layer_count>im->layers-req.base_layer) return -1;
             VkBufferImageCopy region{};
             region.bufferOffset = req.buffer_offset;
             region.bufferRowLength = req.row_length;
@@ -2245,6 +2248,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto dst = buffers.get(req.dst_buffer);
             if (!cs || !src || !dst || cs->owner_device != req.device || src->owner_device != req.device ||
                 dst->owner_device != req.device || !req.size) return -1;
+            if (!cs->recording || cs->inside() || !(src->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+                !(dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return -1;
             if (req.src_offset > src->size || req.size > src->size - req.src_offset) return -1;
             if (req.dst_offset > dst->size || req.size > dst->size - req.dst_offset) return -1;
             VkBufferCopy copy{req.src_offset, req.dst_offset, req.size};
@@ -2808,6 +2813,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             });
             return 0;
         }
+        case Op::TemplateCheck: return template_check({in,in_size},out);
         case Op::DescriptorBatch: return descriptor_batch({in,in_size},out);
         case Op::DescriptorCopy: return descriptor_copy({in,in_size},out);
         case Op::UpdateDescriptorSet: return descriptor_write({in,in_size});
@@ -2847,6 +2853,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto img = images.get(req.dst_image);
             if (!cs || !buf || !img || cs->owner_device != req.device ||
                 buf->owner_device != req.device || img->owner_device != req.device ||
+                !cs->recording || cs->inside() || !(buf->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+                !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || img->samples!=1 || req.buffer_offset>=buf->size ||
+                req.mip_level>=img->levels || req.base_array_layer>=img->layers || req.layer_count>img->layers-req.base_array_layer ||
                 req.extent_w == 0 || req.extent_h == 0 || req.extent_d == 0 || req.layer_count == 0) return -1;
             VkBufferImageCopy region{};
             region.bufferOffset = req.buffer_offset;

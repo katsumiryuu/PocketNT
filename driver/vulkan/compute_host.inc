@@ -23,7 +23,8 @@ i32 compute_command(wire::Reader r, std::vector<u8>& out) {
             !q.x || q.x>VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return -1;
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(d->gpu,VkFormat(q.x),&props);
-        if ((b->usage & 12u & props.bufferFeatures)!=(b->usage & 12u)) return -1;
+        if ((b->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) && !(props.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) return -1;
+        if ((b->usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) && !(props.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) return -1;
         VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,nullptr,0,b->buffer,VkFormat(q.x),q.offset,q.range};
         auto v=std::make_shared<BufferViewState>();
         v->owner_device=q.device;

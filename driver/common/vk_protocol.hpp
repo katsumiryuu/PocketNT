@@ -226,6 +226,7 @@ enum class Op : u32 {
     Transfer = 108,
     DescriptorBatch = 109,
     DescriptorCopy = 110,
+    TemplateCheck = 111,
     CmdDynamicState = 106,
 };
 
@@ -1042,6 +1043,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::Transfer:
     case Op::DescriptorBatch:
     case Op::DescriptorCopy:
+    case Op::TemplateCheck:
     case Op::CmdDynamicState:
     case Op::CmdBeginRendering:
     case Op::CmdEndRendering:

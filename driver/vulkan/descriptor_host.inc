@@ -147,3 +147,23 @@ i32 descriptor_write(wire::Reader r) {
     vkUpdateDescriptorSets(ds->device,1,&w,0,nullptr);
     return 0;
 }
+
+i32 template_check(wire::Reader r,std::vector<u8>& out) {
+    wire::TemplateCheck q{};
+    if (!r.get(q) || q.count>256 || r.left!=q.count*sizeof(wire::TemplateBinding)) return -1;
+    if (q.set) {
+        auto ds=descriptor_sets.get(q.set);
+        if (q.count || !ds || ds->owner_device!=q.device || ds->layout->layout_id!=q.layout) return -1;
+    } else {
+        DescriptorSetState temp{};
+        temp.layout=descriptor_set_layouts.get(q.layout);
+        if (!temp.layout || temp.layout->owner_device!=q.device || !q.count) return -1;
+        for (u32 i=0;i<q.count;++i) {
+            wire::TemplateBinding b{};
+            if (!r.get(b)) return -1;
+            int idx=binding_index(temp,b.binding,b.element,b.count);
+            if (idx<0 || temp.layout->info.bindings[idx].descriptor_type!=b.type) return -1;
+        }
+    }
+    return reply(out,VK_SUCCESS);
+}
