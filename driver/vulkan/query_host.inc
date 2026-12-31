@@ -67,7 +67,7 @@ i32 query_pool(wire::Reader r, std::vector<u8>& out) {
     auto& active = cs->active_queries[pool->type];
     switch (q.op) {
     case wire::CmdReset:
-        if (cs->active_rp || (active.first == q.pool && active.second >= q.first && active.second - q.first < q.count))
+        if (cs->inside() || (active.first == q.pool && active.second >= q.first && active.second - q.first < q.count))
             return -1;
         vkCmdResetQueryPool(cs->cmd, pool->pool, q.first, q.count);
         break;
@@ -95,7 +95,7 @@ i32 query_pool(wire::Reader r, std::vector<u8>& out) {
         break;
     case wire::Copy: {
         auto buf = buffers.get(q.buffer);
-        if (cs->active_rp || !buf || buf->owner_device != q.device || !(buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        if (cs->inside() || !buf || buf->owner_device != q.device || !(buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
             q.offset % width || q.stride % width || q.offset > buf->size || bytes > buf->size - q.offset ||
             (q.count > 1 && (q.stride < bytes || q.stride > (buf->size - q.offset - bytes) / (q.count - 1)))) return -1;
         vkCmdCopyQueryPoolResults(cs->cmd, pool->pool, q.first, q.count, buf->buffer, q.offset, q.stride, q.flags);

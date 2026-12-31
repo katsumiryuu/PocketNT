@@ -220,6 +220,8 @@ enum class Op : u32 {
     QueryPool = 101,
     BeginPresent = 102,
     CmdPushConstants = 103,
+    CmdBeginRendering = 104,
+    CmdEndRendering = 105,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -490,6 +492,22 @@ struct VertexBinding { u32 binding, stride, rate; };
 struct VertexAttribute { u32 location, binding, format, offset; };
 struct BlendTarget { u32 enabled, src, dst, op, src_alpha, dst_alpha, alpha_op, mask; };
 static_assert(sizeof(VertexBinding) == 12 && sizeof(VertexAttribute) == 16 && sizeof(BlendTarget) == 32);
+constexpr u32 kColors = 8;
+struct RenderingFormats {
+    u32 count, colors[kColors], depth, stencil, samples;
+    bool operator==(const RenderingFormats&) const = default;
+};
+struct RenderingAttachment {
+    u64 view, resolve;
+    u32 layout, mode, resolve_layout, load, store, clear[4], reserved;
+};
+struct RenderingReq {
+    u64 device, cmd;
+    i32 x, y;
+    u32 width, height, layers, count, depth, stencil;
+    RenderingAttachment colors[kColors], ds[2];
+};
+static_assert(sizeof(RenderingFormats) == 48 && sizeof(RenderingAttachment) == 56 && sizeof(RenderingReq) == 608);
 struct CreateGraphicsPipelineReq {
     u64 device;
     u64 render_pass;
@@ -1000,6 +1018,8 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::SubmitBatch:
     case Op::Dependency:
     case Op::Event:
+    case Op::CmdBeginRendering:
+    case Op::CmdEndRendering:
     case Op::CmdPushConstants:
     case Op::BeginPresent:
     case Op::QueryPool: return 0;  // control socket only
@@ -1146,7 +1166,10 @@ constexpr u64 kMemoryScope = 1ull << 42;
 constexpr u64 kMemoryChains = 1ull << 43;
 constexpr u64 kSync2 = 1ull << 9;
 constexpr u64 kSupportedVk12Features = kTimeline | kHostReset | kMemoryModel | kMemoryScope | kMemoryChains;
-constexpr u64 kSupportedVk13Features = kSync2;
+// Direct ICD feature negotiation only. Do not list VK_KHR_dynamic_rendering
+// until the guest has the renderpass2/depth_stencil_resolve dependency chain.
+constexpr u64 kRendering = 1ull << 12;
+constexpr u64 kSupportedVk13Features = kSync2 | kRendering;
 struct ModernExtension {
     const char* name;
     u64 bit;

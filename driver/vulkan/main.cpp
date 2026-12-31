@@ -65,6 +65,7 @@ struct PhysicalDeviceState {
 struct LogicalDeviceState {
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkPhysicalDeviceLimits limits{};
+    VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
     VkDevice device = VK_NULL_HANDLE;
     u64 enabled = 0;
     u32 timestamp_bits = 0;
@@ -80,6 +81,8 @@ struct LogicalDeviceState {
         PFN_vkCmdSetEvent2 set_event{};
         PFN_vkCmdResetEvent2 reset_event{};
         PFN_vkCmdWaitEvents2 wait_events{};
+        PFN_vkCmdBeginRendering begin_rendering{};
+        PFN_vkCmdEndRendering end_rendering{};
     } fn;
     VkQueue queue = VK_NULL_HANDLE;
     u32 queue_family = 0;
@@ -278,6 +281,7 @@ struct MemoryState {
 };
 
 struct ImageState {
+    u32 width{}, height{}, samples{}, usage{};
     u32 levels = 1, layers = 1;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
@@ -287,6 +291,7 @@ struct ImageState {
 };
 
 struct ImageViewState {
+    VkImageViewCreateInfo info{};
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -355,6 +360,9 @@ struct CommandBufferState {
     std::pair<u64, u32> active_queries[3]{};
     u64 active_fb = 0;
     u64 active_rp = 0;
+    bool dynamic = false;
+    RenderingFormats rendering{};
+    bool inside() const { return active_rp || dynamic; }
     std::vector<PendingLayoutOp> pending_layouts;
 };
 
@@ -559,6 +567,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     if (host_has_ext("VK_KHR_vulkan_memory_model")) chain(&model);
                 }
                 if (st->host_api_version < VK_API_VERSION_1_3 && host_has_ext("VK_KHR_synchronization2")) chain(&sync);
+                VkPhysicalDeviceDynamicRenderingFeatures rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+                if (st->host_api_version >= VK_API_VERSION_1_2 && st->host_api_version < VK_API_VERSION_1_3 &&
+                    host_has_ext("VK_KHR_dynamic_rendering")) chain(&rendering);
                 f2.pNext = tail;
                 get_feats2(pd, &f2);
                 if (st->host_api_version >= VK_API_VERSION_1_2) {
@@ -580,6 +591,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (model.vulkanMemoryModel) ef.host_vk12 |= kMemoryModel;
                 if (model.vulkanMemoryModelDeviceScope) ef.host_vk12 |= kMemoryScope;
                 if (model.vulkanMemoryModelAvailabilityVisibilityChains) ef.host_vk12 |= kMemoryChains;
+                if (rendering.dynamicRendering) ef.host_vk13 |= kRendering;
                 if (sync.synchronization2) ef.host_vk13 |= kSync2;
                 ef.bridge_vk12 = ef.host_vk12 & kSupportedVk12Features;
                 ef.bridge_vk13 = ef.host_vk13 & kSupportedVk13Features;
@@ -710,6 +722,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
     }
 
 #include "submit_host.inc"
+#include "rendering_host.inc"
 #include "query_host.inc"
 #include "dependency_host.inc"
 
@@ -1025,7 +1038,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             dci.pQueueCreateInfos = &qci;
             dci.pEnabledFeatures = features_ptr;
             const u64 enabled = req.enabled_ext_flags;
-            const char* host_exts[5]{};
+            const char* host_exts[6]{};
             dci.ppEnabledExtensionNames = host_exts;
             auto enable = [&](auto& feature, const char* extension, u32 promoted) {
                 feature.pNext = const_cast<void*>(dci.pNext);
@@ -1046,6 +1059,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (enabled & kTimeline) enable(timeline, "VK_KHR_timeline_semaphore", VK_API_VERSION_1_2);
             if (enabled & kHostReset) enable(reset, "VK_EXT_host_query_reset", VK_API_VERSION_1_2);
             if (enabled & kMemoryModel) enable(model, "VK_KHR_vulkan_memory_model", VK_API_VERSION_1_2);
+            VkPhysicalDeviceDynamicRenderingFeatures rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, nullptr, VK_TRUE};
+            if (enabled & kRendering) enable(rendering, "VK_KHR_dynamic_rendering", VK_API_VERSION_1_3);
             if (enabled & kSync2) enable(sync, "VK_KHR_synchronization2", VK_API_VERSION_1_3);
             VkDevice dev = VK_NULL_HANDLE;
             const VkResult vr = vkCreateDevice(pd->device, &dci, nullptr, &dev);
@@ -1059,6 +1074,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->enabled = enabled;
             st->limits = pd->exposed_limits;
             st->gpu = pd->device;
+            if (enabled & kRendering) {
+                VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &st->resolve};
+                vkGetPhysicalDeviceProperties2(pd->device, &props);
+            }
             st->timestamp_bits = pd->timestamp_bits(qfam);
             st->precise = enabled_features.occlusionQueryPrecise;
             st->statistics = enabled_features.pipelineStatisticsQuery;
@@ -1072,6 +1091,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                  (!load(f.counter, "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR", VK_API_VERSION_1_2) ||
                   !load(f.wait, "vkWaitSemaphores", "vkWaitSemaphoresKHR", VK_API_VERSION_1_2) ||
                   !load(f.signal, "vkSignalSemaphore", "vkSignalSemaphoreKHR", VK_API_VERSION_1_2))) ||
+                ((enabled & kRendering) &&
+                 (!load(f.begin_rendering, "vkCmdBeginRendering", "vkCmdBeginRenderingKHR", VK_API_VERSION_1_3) ||
+                  !load(f.end_rendering, "vkCmdEndRendering", "vkCmdEndRenderingKHR", VK_API_VERSION_1_3))) ||
                 ((enabled & kHostReset) && !load(f.reset, "vkResetQueryPool", "vkResetQueryPoolEXT", VK_API_VERSION_1_2)) ||
                 ((enabled & kSync2) &&
                  (!load(f.submit, "vkQueueSubmit2", "vkQueueSubmit2KHR", VK_API_VERSION_1_3) ||
@@ -1319,6 +1341,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = dev->device;
             st->image = img;
+            st->width = ici.extent.width;
+            st->height = ici.extent.height;
+            st->samples = ici.samples;
+            st->usage = ici.usage;
             st->levels = req.mip_levels;
             st->layers = req.array_layers;
             const u64 h = images.insert(std::move(st));
@@ -1385,6 +1411,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = req.device;
             st->device = ist->device;
             st->view = view;
+            st->info = ivci;
             st->image = req.image;
             const u64 h = image_views.insert(std::move(st));
             if (!h) {
@@ -1895,6 +1922,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             for (auto& active : st->active_queries) active = {};
             st->active_fb = 0;
             st->active_rp = 0;
+            st->dynamic = false;
             st->pending_layouts.clear();
             if (auto ps = command_pools.get(st->pool_handle)) st->pool_gen = ps->reset_gen;
             return 0;
@@ -1905,9 +1933,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto st = command_buffers.get(req.handle);
             if (!st || st->owner_device != req.device) return -1;
+            if (st->inside()) return -1;
             for (auto active : st->active_queries) if (active.first) return -1;
             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
         }
+        case Op::CmdBeginRendering:
+        case Op::CmdEndRendering:
+            return rendering_command(op, in, in_size, out);
         case Op::CmdBeginRenderPass: {
             if (in_size < sizeof(CmdBeginRenderPassReq)) return -1;
             CmdBeginRenderPassReq req{};
@@ -1915,7 +1947,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.cmd);
             auto rps = render_passes.get(req.render_pass);
             auto fbs = framebuffers.get(req.framebuffer);
-            if (!cs || !rps || !fbs) return -1;
+            if (!cs || cs->inside() || !rps || !fbs) return -1;
             if (cs->owner_device != req.device || rps->owner_device != req.device || fbs->owner_device != req.device) return -1;
             VkClearValue clear{};
             std::memcpy(clear.color.float32, req.clear_rgba, sizeof(req.clear_rgba));
@@ -1937,6 +1969,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.handle);
             if (!cs || cs->owner_device != req.device) return -1;
+            if (!cs->active_rp) return -1;
             vkCmdEndRenderPass(cs->cmd);
             if (cs->active_fb && cs->active_rp) {
                 auto fbs = framebuffers.get(cs->active_fb);
@@ -2310,6 +2343,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 is->owner_device = req.device;
                 is->device = dev->device;
                 is->image = img;
+                is->width = ici.extent.width;
+                is->height = ici.extent.height;
+                is->samples = ici.samples;
+                is->usage = ici.usage;
                 is->swapchain_index = i;
                 const u64 ih = images.insert(std::move(is));
                 if (!ih) {

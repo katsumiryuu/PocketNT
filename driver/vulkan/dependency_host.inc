@@ -32,7 +32,7 @@ i32 event_rpc(wire::Reader r, std::vector<u8>& out) {
     }
     if (e.op == wire::ResetCmd) {
         auto cs = command_buffers.get(e.cmd);
-        if (!cs || cs->owner_device != e.device || !dev->fn.reset_event || cs->active_rp) return -1;
+        if (!cs || cs->owner_device != e.device || !dev->fn.reset_event || cs->inside()) return -1;
         dev->fn.reset_event(cs->cmd, st->event, e.stage);
         return reply(out, VK_SUCCESS);
     }
@@ -49,7 +49,7 @@ i32 dependency_rpc(wire::Reader r, std::vector<u8>& out) {
         (h.operation != wire::WaitCmd && h.count != 1)) return -1;
     auto dev = devices.get(h.device);
     auto cs = command_buffers.get(h.cmd);
-    if (!dev || !dev->fn.barrier || !cs || cs->owner_device != h.device || cs->active_rp) return -1;
+    if (!dev || !dev->fn.barrier || !cs || cs->owner_device != h.device || cs->inside()) return -1;
     struct Storage {
         std::vector<VkMemoryBarrier2> memory;
         std::vector<VkBufferMemoryBarrier2> buffers;

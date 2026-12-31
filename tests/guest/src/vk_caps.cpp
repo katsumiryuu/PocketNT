@@ -367,8 +367,13 @@ int main() {
                       (q_vk12.val.fields[41] == advertised("VK_KHR_vulkan_memory_model")) &&
                       (q_vk12.val.fields[41] || (!q_vk12.val.fields[42] && !q_vk12.val.fields[43]));
     for (int i = 0; i < 47; ++i) if (i != 36 && i != 37 && (i < 41 || i > 43) && q_vk12.val.fields[i] != 0) vk12_clean = false;
-    bool vk13_clean = q_vk13.val.fields[9] == advertised("VK_KHR_synchronization2");
-    for (int i = 0; i < 15; ++i) if (i != 9 && q_vk13.val.fields[i] != 0) vk13_clean = false;
+    struct RenderingFeature { uint32_t type; void* next; uint32_t enabled; } rendering{1000044003, nullptr, 2};
+    Features2 renderingQuery{1000059000u, &rendering, {}};
+    call_void("vkGetPhysicalDeviceFeatures2KHR", pd, &renderingQuery);
+    bool vk13_clean = q_vk13.val.fields[9] == advertised("VK_KHR_synchronization2") &&
+                      !advertised("VK_KHR_dynamic_rendering") && rendering.enabled <= 1 &&
+                      rendering.enabled == q_vk13.val.fields[12];
+    for (int i = 0; i < 15; ++i) if (i != 9 && i != 12 && q_vk13.val.fields[i] != 0) vk13_clean = false;
     bool r2_clean = true;
     for (int i = 0; i < 3; ++i) if (q_r2.val.fields[i] != 0) r2_clean = false;
     const bool sdp_consistent = (q_vk11.val.fields[11] == q_sdp.val.shaderDrawParameters) &&
@@ -453,7 +458,7 @@ int main() {
     check("reject vk12 pNext feat", call_rc("vkCreateDevice", pd, &di_vk12, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 
     Vk13Features vk13_f{53, nullptr, {}};
-    vk13_f.fields[12] = 1;  // dynamicRendering (unsupported)
+    vk13_f.fields[14] = 1;  // maintenance4 (unsupported)
     DevInfo di_vk13{3, &vk13_f, 0, 1, &qi, 0, nullptr, 0, nullptr, nullptr};
     check("reject vk13 pNext feat", call_rc("vkCreateDevice", pd, &di_vk13, nullptr, &tmp_dev) == VK_ERROR_FEATURE_NOT_PRESENT && !tmp_dev);
 

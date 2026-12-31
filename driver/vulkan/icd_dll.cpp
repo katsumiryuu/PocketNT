@@ -423,6 +423,7 @@ bool any_bool_set(const void* struct_ptr, uint32_t count) {
 struct FeatureNode { u64 mask; u32 shift, count; };
 FeatureNode feature_node(u32 type) {
     switch (type) {
+    case 1000044003: return {pntvk::kRendering, 12, 1};
     case 1000207000: return {pntvk::kTimeline, 37, 1};
     case 1000261000: return {pntvk::kHostReset, 36, 1};
     case 1000211000: return {pntvk::kMemoryModel | pntvk::kMemoryScope | pntvk::kMemoryChains, 41, 3};
@@ -1397,14 +1398,14 @@ void VKAPI_CALL pnt_vkCmdBeginRenderPass(VkInstance cmd, const VkRenderPassBegin
     if (bi->clearValueCount && bi->pClearValues) {
         std::memcpy(req.clear_rgba, bi->pClearValues[0].color, sizeof(req.clear_rgba));
     }
-    (void)c->cmd_begin_render_pass(req);
+    if (!c->cmd_begin_render_pass(req)) obj->recording_error = true;
 }
 
 void VKAPI_CALL pnt_vkCmdEndRenderPass(VkInstance cmd) {
     if (!cmd) return;
     if (pntvk::IcdClient* c = get_client()) {
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
-        (void)c->cmd_end_render_pass(obj->owner_device, obj->remote_handle);
+        if (!c->cmd_end_render_pass(obj->owner_device, obj->remote_handle)) obj->recording_error = true;
     }
 }
 
@@ -1574,6 +1575,7 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
 }
 
 #include "submit_guest.inc"
+#include "rendering_guest.inc"
 
 void VKAPI_CALL pnt_vkCmdPushConstants(void* cmd, u64 layout, u32 stages, u32 offset, u32 size, const void* data) {
     auto* c = static_cast<DispatchableObject*>(cmd);
@@ -2209,6 +2211,8 @@ PFN_vkVoidFunction VKAPI_CALL pnt_vkGetDeviceProcAddr(VkInstance device, const c
         const auto n = std::strlen(core);
         return !std::strncmp(pName, core, n) && (!pName[n] || !std::strcmp(pName + n, suffix));
     };
+    if (!(enabled & pntvk::kRendering) && (matches("vkCmdBeginRendering", "KHR") ||
+        matches("vkCmdEndRendering", "KHR"))) return nullptr;
     if (!(enabled & pntvk::kTimeline) && (matches("vkSignalSemaphore", "KHR") ||
         matches("vkWaitSemaphores", "KHR") || matches("vkGetSemaphoreCounterValue", "KHR"))) return nullptr;
     if (!(enabled & pntvk::kHostReset) && matches("vkResetQueryPool", "EXT")) return nullptr;
@@ -2741,6 +2745,10 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBindIndexBuffer);
     if (std::strcmp(name, "vkCmdCopyBuffer") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBuffer);
+    if (!std::strcmp(name, "vkCmdBeginRendering") || !std::strcmp(name, "vkCmdBeginRenderingKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginRendering);
+    if (!std::strcmp(name, "vkCmdEndRendering") || !std::strcmp(name, "vkCmdEndRenderingKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndRendering);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)
