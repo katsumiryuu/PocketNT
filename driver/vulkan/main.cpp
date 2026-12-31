@@ -364,9 +364,10 @@ struct CommandBufferState {
     u64 active_rp = 0;
     bool dynamic = false;
     RenderingFormats rendering{};
-    bool bound_dynamic = false;
+    bool recording = false, bound = false, bound_dynamic = false;
     RenderingFormats pipeline_formats{};
     bool compatible() const {
+        if (!recording || !bound) return false;
         if (!dynamic) return active_rp && !bound_dynamic;
         auto f = rendering;
         if (!f.samples) f.samples = pipeline_formats.samples;
@@ -1689,7 +1690,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(q.cmd);
             auto lo = pipeline_layouts.get(q.layout);
             const auto& r = q.range;
-            if (!cs || !lo || cs->owner_device != q.device || lo->owner_device != q.device || !r.valid()) return -1;
+            if (!cs || !cs->recording || !lo || cs->owner_device != q.device || lo->owner_device != q.device || !r.valid()) return -1;
             u32 covered = 0;
             for (auto range : lo->ranges) {
                 if (range.offset >= r.offset + r.size || r.offset >= range.offset + range.size) continue;
@@ -1782,7 +1783,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
             auto dev = devices.get(req.device);
             if (!dev || req.binding_count > dev->limits.maxVertexInputBindings ||
-                req.attribute_count > dev->limits.maxVertexInputAttributes || req.dynamic_mask & ~3u ||
+                req.attribute_count > dev->limits.maxVertexInputAttributes || req.dynamic_mask & ~kGraphicsStates ||
                 req.topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return -1;
             VkVertexInputBindingDescription bindings[kVertexSlots]{};
             VkVertexInputAttributeDescription attrs[kVertexSlots]{};
@@ -1845,10 +1846,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkGraphicsPipelineCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
             std::memcpy(cb.blendConstants, req.constants, sizeof(req.constants));
-            VkDynamicState states[2]{};
+            VkDynamicState states[9]{};
             VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-            if (req.dynamic_mask & 1) states[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_VIEWPORT;
-            if (req.dynamic_mask & 2) states[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_SCISSOR;
+            for (u32 i = 0; i <= 8; ++i)
+                if (req.dynamic_mask & (1u << i)) states[dyn.dynamicStateCount++] = VkDynamicState(i);
             dyn.pDynamicStates = states;
             pci.pDynamicState = req.dynamic_mask ? &dyn : nullptr;
             pci.stageCount = 2;
@@ -1938,7 +1939,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->active_fb = 0;
             st->active_rp = 0;
             st->dynamic = false;
-            st->bound_dynamic = false;
+            st->recording = true;
+            st->bound = st->bound_dynamic = false;
             st->pending_layouts.clear();
             if (auto ps = command_pools.get(st->pool_handle)) st->pool_gen = ps->reset_gen;
             return 0;
@@ -1949,9 +1951,26 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto st = command_buffers.get(req.handle);
             if (!st || st->owner_device != req.device) return -1;
-            if (st->inside()) return -1;
+            if (!st->recording || st->inside()) return -1;
             for (auto active : st->active_queries) if (active.first) return -1;
+            st->recording = false;
             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
+        }
+        case Op::CmdDynamicState: {
+            if (in_size != sizeof(DynamicReq)) return -1;
+            DynamicReq q{};
+            std::memcpy(&q, in, sizeof(q));
+            auto cs = command_buffers.get(q.cmd);
+            if (!cs || cs->owner_device != q.device || !cs->recording) return -1;
+            if (q.state != VK_DYNAMIC_STATE_BLEND_CONSTANTS && (!q.faces || (q.faces & ~3u))) return -1;
+            switch (q.state) {
+            case VK_DYNAMIC_STATE_BLEND_CONSTANTS: vkCmdSetBlendConstants(cs->cmd, q.constants); break;
+            case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: vkCmdSetStencilCompareMask(cs->cmd, q.faces, q.value); break;
+            case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK: vkCmdSetStencilWriteMask(cs->cmd, q.faces, q.value); break;
+            case VK_DYNAMIC_STATE_STENCIL_REFERENCE: vkCmdSetStencilReference(cs->cmd, q.faces, q.value); break;
+            default: return -1;
+            }
+            return reply(out, VK_SUCCESS);
         }
         case Op::CmdBeginRendering:
         case Op::CmdEndRendering:
@@ -2008,6 +2027,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto pl = pipelines.get(req.pipeline);
             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
             if (req.bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                cs->bound = true;
                 cs->bound_dynamic = pl->dynamic;
                 cs->pipeline_formats = pl->formats;
             }
@@ -2120,6 +2140,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             CmdCopyImageToBufferReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
+            if (!cs || cs->dynamic) return -1;
             auto im = images.get(req.src_image);
             auto buf = buffers.get(req.dst_buffer);
             if (!cs || !im || !buf) return -1;
@@ -2195,6 +2216,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             CmdCopyBufferReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
+            if (!cs || cs->dynamic) return -1;
             auto src = buffers.get(req.src_buffer);
             auto dst = buffers.get(req.dst_buffer);
             if (!cs || !src || !dst || cs->owner_device != req.device || src->owner_device != req.device ||
@@ -2844,6 +2866,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             CmdCopyBufferToImageReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
+            if (!cs || cs->dynamic) return -1;
             auto buf = buffers.get(req.src_buffer);
             auto img = images.get(req.dst_image);
             if (!cs || !buf || !img || cs->owner_device != req.device ||
@@ -2868,6 +2891,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             CmdImageMemoryBarrierReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
+            if (!cs || cs->dynamic) return -1;
             auto img = images.get(req.image);
             if (!cs || !img || cs->owner_device != req.device || img->owner_device != req.device ||
                 req.level_count == 0 || req.layer_count == 0) return -1;

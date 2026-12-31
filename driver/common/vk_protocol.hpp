@@ -222,6 +222,7 @@ enum class Op : u32 {
     CmdPushConstants = 103,
     CmdBeginRendering = 104,
     CmdEndRendering = 105,
+    CmdDynamicState = 106,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -492,6 +493,14 @@ struct VertexBinding { u32 binding, stride, rate; };
 struct VertexAttribute { u32 location, binding, format, offset; };
 struct BlendTarget { u32 enabled, src, dst, op, src_alpha, dst_alpha, alpha_op, mask; };
 static_assert(sizeof(VertexBinding) == 12 && sizeof(VertexAttribute) == 16 && sizeof(BlendTarget) == 32);
+// Viewport, scissor, blend constants, stencil compare/write mask and reference.
+constexpr u32 kGraphicsStates = 0x1d3;
+struct DynamicReq {
+    u64 device, cmd;
+    u32 state, faces, value, reserved;
+    float constants[4];
+};
+static_assert(sizeof(DynamicReq) == 48);
 constexpr u32 kColors = 8;
 struct RenderingFormats {
     u32 count, colors[kColors], depth, stencil, samples;
@@ -1022,6 +1031,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::SubmitBatch:
     case Op::Dependency:
     case Op::Event:
+    case Op::CmdDynamicState:
     case Op::CmdBeginRendering:
     case Op::CmdEndRendering:
     case Op::CmdPushConstants:

@@ -5,7 +5,7 @@ i32 rendering_command(Op op, const u8* in, u32 size, std::vector<u8>& out) {
     std::memcpy(&q, in, size);
     auto dev = devices.get(q.device);
     auto cs = command_buffers.get(q.cmd);
-    if (!dev || !(dev->enabled & kRendering) || !cs || cs->owner_device != q.device) return -1;
+    if (!dev || !(dev->enabled & kRendering) || !cs || !cs->recording || cs->owner_device != q.device) return -1;
     if (op == Op::CmdEndRendering) {
         if (!cs->dynamic) return -1;
         dev->fn.end_rendering(cs->cmd);

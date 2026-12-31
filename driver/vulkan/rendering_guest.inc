@@ -57,3 +57,17 @@ void VKAPI_CALL pnt_vkCmdEndRendering(void* cmd) {
     if (!(c->enabled & pntvk::kRendering) || single_rpc(pntvk::Op::CmdEndRendering, q) != VK_SUCCESS)
         c->recording_error = true;
 }
+
+void set_dynamic(void* cmd, u32 state, u32 faces, u32 value, const float* constants = nullptr) {
+    auto* c = static_cast<DispatchableObject*>(cmd);
+    if (!c) return;
+    pntvk::DynamicReq q{c->owner_device, c->remote_handle, state, faces, value, 0, {}};
+    if (constants) std::memcpy(q.constants, constants, sizeof(q.constants));
+    if ((state == 4 && !constants) || single_rpc(pntvk::Op::CmdDynamicState, q) != VK_SUCCESS)
+        c->recording_error = true;
+}
+
+void VKAPI_CALL pnt_vkCmdSetBlendConstants(void* cmd, const float* values) { set_dynamic(cmd, 4, 0, 0, values); }
+void VKAPI_CALL pnt_vkCmdSetStencilCompareMask(void* cmd, u32 faces, u32 mask) { set_dynamic(cmd, 6, faces, mask); }
+void VKAPI_CALL pnt_vkCmdSetStencilWriteMask(void* cmd, u32 faces, u32 mask) { set_dynamic(cmd, 7, faces, mask); }
+void VKAPI_CALL pnt_vkCmdSetStencilReference(void* cmd, u32 faces, u32 ref) { set_dynamic(cmd, 8, faces, ref); }

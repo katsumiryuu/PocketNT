@@ -223,8 +223,8 @@ int main() {
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
     VkCommandPool pool{};
     CHECK(!vkCreateCommandPool(dev,&poolInfo,nullptr,&pool));
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,6};
-    VkCommandBuffer cmds[6]{};
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,7};
+    VkCommandBuffer cmds[7]{};
     CHECK(!vkAllocateCommandBuffers(dev,&ai,cmds));
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     float tint[]{1,0,0,0.5f};
@@ -270,7 +270,12 @@ int main() {
     }
     vkUnmapMemory(dev,host);
     std::puts("legacy vertex, push, dynamic scissor and blend pixels: ok");
-    // DYNAMIC
+    LOAD(vkCmdSetStencilReference); LOAD(vkCmdSetStencilCompareMask); LOAD(vkCmdSetStencilWriteMask);
+    CHECK(vkCmdSetStencilReference && vkCmdSetStencilCompareMask && vkCmdSetStencilWriteMask);
+    VkDynamicState expanded[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                              VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK};
+    dyn.dynamicStateCount = 5;
+    dyn.pDynamicStates = expanded;
     VkImageFormatProperties support{};
     VkFormat depthFormat = VK_FORMAT_D24_UNORM_S8_UINT;
     auto depthSupported = [&] {
@@ -336,6 +341,12 @@ int main() {
         else vkCmdBeginRendering(cmds[i],&bad);
         CHECK(vkEndCommandBuffer(cmds[i]) < 0);
     }
+    CHECK(!vkBeginCommandBuffer(cmds[6],&begin));
+    VkRenderingInfo empty{VK_STRUCTURE_TYPE_RENDERING_INFO,nullptr,0,rp.renderArea,1};
+    vkCmdBeginRendering(cmds[6],&empty);
+    vkCmdBeginRenderingKHR(cmds[6],&empty);
+    vkCmdEndRendering(cmds[6]);
+    CHECK(vkEndCommandBuffer(cmds[6]) < 0);
     std::puts("rendering feature, aliases and negative guards: ok");
     cmd = cmds[2];
     CHECK(!vkBeginCommandBuffer(cmd,&begin));
@@ -353,7 +364,15 @@ int main() {
     vkCmdBindVertexBuffers(cmd,1,1,&buf,&offset);
     vkCmdSetViewport(cmd,0,1,&vp);
     vkCmdSetScissor(cmd,0,1,&left);
+    vkCmdSetStencilCompareMask(cmd,VK_STENCIL_FACE_FRONT_AND_BACK,255);
+    vkCmdSetStencilWriteMask(cmd,VK_STENCIL_FACE_FRONT_AND_BACK,255);
+    vkCmdSetStencilReference(cmd,VK_STENCIL_FACE_FRONT_AND_BACK,6);
+    vkCmdSetScissor(cmd,0,1,&rp.renderArea);
     tint[3] = 1;
+    vkCmdPushConstants(cmd,layout,push.stageFlags,0,16,tint);
+    vkCmdDraw(cmd,3,1,0,0); // Wrong reference must leave both targets green.
+    vkCmdSetStencilReference(cmd,VK_STENCIL_FACE_FRONT_AND_BACK,7);
+    vkCmdSetScissor(cmd,0,1,&left);
     vkCmdPushConstants(cmd,layout,push.stageFlags,0,16,tint);
     vkCmdDraw(cmd,3,1,0,0);
     tint[0] = 0; // Equal depth must fail the second draw.

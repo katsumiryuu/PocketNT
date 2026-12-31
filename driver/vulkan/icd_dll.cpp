@@ -1291,11 +1291,11 @@ VkResult VKAPI_CALL pnt_vkCreateGraphicsPipelines(VkInstance device, uint64_t, u
         }
     }
     if (auto* d = ci.pDynamicState) {
-        if (d->type != 27 || d->next || d->flags || d->count > 2 || (d->count && !d->states))
+        if (d->type != 27 || d->next || d->flags || d->count > 6 || (d->count && !d->states))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         for (u32 i = 0; i < d->count; ++i) {
             const auto state = d->states[i];
-            if (state > 1 || (req.dynamic_mask & (1u << state))) return VK_ERROR_FEATURE_NOT_PRESENT;
+            if (state > 8 || !(pntvk::kGraphicsStates & (1u << state)) || (req.dynamic_mask & (1u << state))) return VK_ERROR_FEATURE_NOT_PRESENT;
             req.dynamic_mask |= 1u << state;
         }
     }
@@ -1452,7 +1452,7 @@ void VKAPI_CALL pnt_vkCmdBindPipeline(VkInstance cmd, uint32_t bindPoint, uint64
     if (!cmd || !pipeline) return;
     if (pntvk::IcdClient* c = get_client()) {
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
-        (void)c->cmd_bind_pipeline(obj->owner_device, obj->remote_handle, pipeline, bindPoint);
+        if (!c->cmd_bind_pipeline(obj->owner_device, obj->remote_handle, pipeline, bindPoint)) obj->recording_error = true;
     }
 }
 
@@ -2788,6 +2788,14 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBeginRendering);
     if (!std::strcmp(name, "vkCmdEndRendering") || !std::strcmp(name, "vkCmdEndRenderingKHR"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdEndRendering);
+    if (!std::strcmp(name, "vkCmdSetBlendConstants"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetBlendConstants);
+    if (!std::strcmp(name, "vkCmdSetStencilReference"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetStencilReference);
+    if (!std::strcmp(name, "vkCmdSetStencilCompareMask"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetStencilCompareMask);
+    if (!std::strcmp(name, "vkCmdSetStencilWriteMask"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetStencilWriteMask);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)
