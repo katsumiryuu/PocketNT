@@ -2,13 +2,14 @@
 // Android's KMT transport is the only part replaced here.
 #include <sys/socket.h>
 #include <unistd.h>
+#include "../../driver/common/vk_turn_lock.hpp"
 #include "../../driver/vulkan/icd_dll.cpp"
 
 extern void serve_test_daemon(int sock);
 namespace {
 struct Channel {
     int fd[2]{};
-    std::mutex lock;
+    pntvk::TurnLock lock;
     std::thread thread;
     alignas(64) unsigned char header[pntvk::kHeaderBytes]{};
     Channel() {

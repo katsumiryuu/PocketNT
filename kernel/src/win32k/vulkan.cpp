@@ -3,6 +3,7 @@
 // dma_buf/memory FD passing over SOCK_SEQPACKET, provides futex wake/wait synchronization, and
 // supports clean shutdown / daemon-loss recovery.
 #include "vulkan.hpp"
+#include "../../../driver/common/vk_turn_lock.hpp"
 
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -55,7 +56,7 @@ struct SwapchainFb {
     }
 };
 
-std::mutex g_vk_mu;
+pntvk::TurnLock g_vk_mu;
 int g_vk_sock = -1;
 Header* g_vk_header = nullptr;
 u64 g_vk_ring_at = 0;
