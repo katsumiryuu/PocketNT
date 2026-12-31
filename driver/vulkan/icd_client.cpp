@@ -425,7 +425,7 @@ bool IcdClient::destroy_pipeline_layout(u64 device, u64 handle) {
 
 bool IcdClient::create_graphics_pipeline(const CreateGraphicsPipelineReq& req, u64& out_handle) {
     out_handle = 0;
-    if (!req.device || !req.render_pass || !req.layout || !req.vert_shader || !req.frag_shader) return false;
+    if (!req.device || !req.layout || !req.vert_shader || !req.frag_shader) return false;
     u32 written = 0;
     return query(Op::CreateGraphicsPipeline, &req, sizeof(req), &out_handle, sizeof(out_handle), &written) &&
            written == sizeof(out_handle) && out_handle != 0;

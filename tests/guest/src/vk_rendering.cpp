@@ -53,6 +53,28 @@ static constexpr uint32_t frag[] = {
     0xc, 0xe, 0x4003d, 0x7, 0x11, 0x10, 0x3003e, 0x9, 0x11, 0x100fd,
     0x10038,
 };
+/* glslc -O mrt.frag
+#version 450
+layout(push_constant) uniform Tint { vec4 color; } tint;
+layout(location=0) out vec4 target;
+layout(location=1) out vec4 other;
+void main() { target=tint.color; other=tint.color.bgra; }
+*/
+static constexpr uint32_t mrt[] = {
+    0x7230203, 0x10000, 0xd000a, 0x16, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47,
+    0x6474732e, 0x3035342e, 0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x4, 0x6e69616d,
+    0x0, 0x9, 0x12, 0x30010, 0x4, 0x7, 0x40047, 0x9, 0x1e, 0x0,
+    0x50048, 0xa, 0x0, 0x23, 0x0, 0x30047, 0xa, 0x2, 0x40047, 0x12,
+    0x1e, 0x1, 0x20013, 0x2, 0x30021, 0x3, 0x2, 0x30016, 0x6, 0x20,
+    0x40017, 0x7, 0x6, 0x4, 0x40020, 0x8, 0x3, 0x7, 0x4003b, 0x8,
+    0x9, 0x3, 0x3001e, 0xa, 0x7, 0x40020, 0xb, 0x9, 0xa, 0x4003b,
+    0xb, 0xc, 0x9, 0x40015, 0xd, 0x20, 0x1, 0x4002b, 0xd, 0xe,
+    0x0, 0x40020, 0xf, 0x9, 0x7, 0x4003b, 0x8, 0x12, 0x3, 0x50036,
+    0x2, 0x4, 0x0, 0x3, 0x200f8, 0x5, 0x50041, 0xf, 0x10, 0xc,
+    0xe, 0x4003d, 0x7, 0x11, 0x10, 0x3003e, 0x9, 0x11, 0x9004f, 0x7,
+    0x15, 0x11, 0x11, 0x2, 0x1, 0x0, 0x3, 0x3003e, 0x12, 0x15,
+    0x100fd, 0x10038,
+};
 #ifndef _WIN32
 int guest_test() {
 #else
@@ -96,6 +118,23 @@ int main() {
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qi};
     VkDevice dev{};
     CHECK(!vkCreateDevice(pd, &di, nullptr, &dev));
+    LOAD(vkGetDeviceProcAddr); LOAD(vkGetPhysicalDeviceFeatures2KHR); LOAD(vkGetPhysicalDeviceImageFormatProperties);
+    LOAD(vkCmdBeginRendering); LOAD(vkCmdEndRenderingKHR); LOAD(vkCmdBeginRenderingKHR); LOAD(vkCmdEndRendering);
+    CHECK(!vkGetDeviceProcAddr(dev,"vkCmdBeginRenderingKHR") && !vkGetDeviceProcAddr(dev,"vkCmdEndRendering"));
+    vkDestroyDevice(dev,nullptr);
+    VkPhysicalDeviceDynamicRenderingFeatures dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&dr};
+    vkGetPhysicalDeviceFeatures2KHR(pd,&features);
+    CHECK(dr.dynamicRendering);
+    di.pNext = &dr;
+    const char* ext = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = &ext;
+    CHECK(vkCreateDevice(pd,&di,nullptr,&dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    di.enabledExtensionCount = 0;
+    CHECK(!vkCreateDevice(pd,&di,nullptr,&dev));
+    CHECK(vkGetDeviceProcAddr(dev,"vkCmdBeginRendering") && vkGetDeviceProcAddr(dev,"vkCmdEndRenderingKHR"));
+    CHECK(vkCmdBeginRendering && vkCmdEndRendering && vkCmdBeginRenderingKHR && vkCmdEndRenderingKHR);
     VkQueue queue{};
     vkGetDeviceQueue(dev, family, 0, &queue);
     VkPhysicalDeviceMemoryProperties mem{};
@@ -114,7 +153,7 @@ int main() {
     VkMemoryRequirements needs{};
     VkBuffer buf{};
     VkDeviceMemory host{}, local{};
-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes + 32,
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 2 * bytes + 32,
                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(!vkCreateBuffer(dev, &bi, nullptr, &buf));
     vkGetBufferMemoryRequirements(dev, buf, &needs);
@@ -184,8 +223,8 @@ int main() {
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
     VkCommandPool pool{};
     CHECK(!vkCreateCommandPool(dev,&poolInfo,nullptr,&pool));
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,2};
-    VkCommandBuffer cmds[2]{};
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,6};
+    VkCommandBuffer cmds[6]{};
     CHECK(!vkAllocateCommandBuffers(dev,&ai,cmds));
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     float tint[]{1,0,0,0.5f};
@@ -231,6 +270,121 @@ int main() {
     }
     vkUnmapMemory(dev,host);
     std::puts("legacy vertex, push, dynamic scissor and blend pixels: ok");
+    // DYNAMIC
+    VkImageFormatProperties support{};
+    VkFormat depthFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+    auto depthSupported = [&] {
+        return !vkGetPhysicalDeviceImageFormatProperties(pd,depthFormat,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,0,&support) && (support.sampleCounts & VK_SAMPLE_COUNT_4_BIT);
+    };
+    if (!depthSupported()) depthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    CHECK(depthSupported());
+    VkImage images[5]{};
+    VkImageView views[5]{};
+    VkDeviceMemory storage[5]{};
+    VkImageSubresourceRange dsRange{VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,1,0,1};
+    for (int i=0; i<5; ++i) {
+        ii.samples = i<2 ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+        if (i>=2) ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (i==4) {
+            ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            ii.format = vi.format = depthFormat;
+            vi.subresourceRange = dsRange;
+        }
+        CHECK(!vkCreateImage(dev,&ii,nullptr,&images[i]));
+        vkGetImageMemoryRequirements(dev,images[i],&needs);
+        CHECK(allocate(needs,0,storage[i]));
+        CHECK(!vkBindImageMemory(dev,images[i],storage[i],0));
+        vi.image = images[i];
+        CHECK(!vkCreateImageView(dev,&vi,nullptr,&views[i]));
+    }
+    VkShaderModuleCreateInfo fs{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,nullptr,0,sizeof(mrt),mrt};
+    CHECK(!vkCreateShaderModule(dev,&fs,nullptr,&stages[1].module));
+    VkFormat formats[]{format,format};
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,nullptr,1,2,formats,depthFormat,depthFormat};
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = ds.depthWriteEnable = ds.stencilTestEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    ds.front = ds.back = {VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_COMPARE_OP_EQUAL,255,255,7};
+    pi.pDepthStencilState = &ds;
+    pi.pNext = &rendering;
+    pi.renderPass = {};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+    VkPipelineColorBlendAttachmentState targets[]{blend,blend};
+    cb.attachmentCount = 2;
+    cb.pAttachments = targets;
+    CHECK(vkCreateGraphicsPipelines(dev,{},1,&pi,nullptr,&pipeline) < 0);
+    rendering.viewMask = 0;
+    CHECK(!vkCreateGraphicsPipelines(dev,{},1,&pi,nullptr,&pipeline));
+    VkRenderingAttachmentInfo colors[2]{};
+    for (int i=0; i<2; ++i) {
+        colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,nullptr,views[i+2],VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_RESOLVE_MODE_AVERAGE_BIT,views[i],VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE};
+        colors[i].clearValue.color.float32[1] = colors[i].clearValue.color.float32[3] = 1;
+    }
+    VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,nullptr,views[4],
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_RESOLVE_MODE_NONE,{}, {},VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE};
+    depth.clearValue.depthStencil = {1,7};
+    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO,nullptr,0,rp.renderArea,1,0,2,colors,&depth,&depth};
+    for (int i=3; i<6; ++i) {
+        CHECK(!vkBeginCommandBuffer(cmds[i],&begin));
+        auto bad = info;
+        if (i==3) bad.colorAttachmentCount = 9;
+        if (i==4) bad.renderArea.extent.width++;
+        if (i==5) vkCmdEndRendering(cmds[i]);
+        else vkCmdBeginRendering(cmds[i],&bad);
+        CHECK(vkEndCommandBuffer(cmds[i]) < 0);
+    }
+    std::puts("rendering feature, aliases and negative guards: ok");
+    cmd = cmds[2];
+    CHECK(!vkBeginCommandBuffer(cmd,&begin));
+    auto transition = [&](int i, VkImageLayout oldLayout, VkImageLayout layout, VkAccessFlags from, VkAccessFlags to) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,from,to,oldLayout,layout,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,images[i],i==4 ? dsRange : range};
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,
+                             0,nullptr,0,nullptr,1,&b);
+    };
+    for (int i=0; i<5; ++i)
+        transition(i,VK_IMAGE_LAYOUT_UNDEFINED,i==4 ? depth.imageLayout : colors[0].imageLayout,0,
+                   VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT);
+    vkCmdBeginRenderingKHR(cmd,&info);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+    vkCmdBindVertexBuffers(cmd,1,1,&buf,&offset);
+    vkCmdSetViewport(cmd,0,1,&vp);
+    vkCmdSetScissor(cmd,0,1,&left);
+    tint[3] = 1;
+    vkCmdPushConstants(cmd,layout,push.stageFlags,0,16,tint);
+    vkCmdDraw(cmd,3,1,0,0);
+    tint[0] = 0; // Equal depth must fail the second draw.
+    vkCmdPushConstants(cmd,layout,push.stageFlags,0,16,tint);
+    vkCmdDraw(cmd,3,1,0,0);
+    vkCmdEndRendering(cmd);
+    for (int i=0; i<5; ++i) {
+        auto layout = i==4 ? depth.imageLayout : colors[0].imageLayout;
+        transition(i,layout,layout,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_MEMORY_READ_BIT);
+    }
+    for (auto& c : colors) c.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    vkCmdBeginRendering(cmd,&info);
+    vkCmdEndRenderingKHR(cmd);
+    for (int i=0; i<2; ++i) {
+        transition(i,colors[i].imageLayout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+        copy.bufferOffset = 32+i*bytes;
+        vkCmdCopyImageToBuffer(cmd,images[i],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buf,1,&copy);
+    }
+    CHECK(!vkEndCommandBuffer(cmd));
+    CHECK(!vkQueueSubmit(queue,1,&submit,{}));
+    CHECK(!vkQueueWaitIdle(queue));
+    CHECK(!vkMapMemory(dev,host,0,2*bytes+32,0,&ptr));
+    for (unsigned i=0; i<2*side*side; ++i) {
+        auto pixel = static_cast<unsigned char*>(ptr)+32+4*i;
+        unsigned channel = i%side >= side/2 ? 1 : (i<side*side ? 0 : 2);
+        CHECK(pixel[channel] == 255 && pixel[(channel+1)%3] == 0 && pixel[(channel+2)%3] == 0 && pixel[3] == 255);
+    }
+    vkUnmapMemory(dev,host);
+    std::puts("dynamic MRT, load/store, depth-stencil and 4x resolve pixels: ok");
     vkDestroyDevice(dev,nullptr);
     vkDestroyInstance(instance,nullptr);
     return 0;

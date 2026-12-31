@@ -508,6 +508,8 @@ struct RenderingReq {
     RenderingAttachment colors[kColors], ds[2];
 };
 static_assert(sizeof(RenderingFormats) == 48 && sizeof(RenderingAttachment) == 56 && sizeof(RenderingReq) == 608);
+struct StencilFace { u32 fail, pass, depth_fail, compare, compare_mask, write_mask, reference; };
+struct DepthState { u32 test, write, compare, stencil; StencilFace front, back; };
 struct CreateGraphicsPipelineReq {
     u64 device;
     u64 render_pass;
@@ -524,11 +526,13 @@ struct CreateGraphicsPipelineReq {
     u32 binding_count, attribute_count;
     VertexBinding bindings[kVertexSlots];
     VertexAttribute attributes[kVertexSlots];
-    BlendTarget blend;
+    RenderingFormats formats;
+    DepthState depth;
+    BlendTarget blend[kColors];
     float constants[4];
     u32 dynamic_mask, reserved;
 };
-static_assert(sizeof(CreateGraphicsPipelineReq) == 608);
+static_assert(sizeof(CreateGraphicsPipelineReq) == 952);
 
 struct AllocateCmdBufReq {
     u64 device;

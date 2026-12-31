@@ -386,8 +386,8 @@ int main() {
     const bool has_mdi = (f1.f[9] != 0);
     const bool limits_audited = p1.limits.maxPushConstantsSize == 128u &&
                                 p1.limits.maxViewports == 1u &&
-                                p1.limits.maxColorAttachments == 1u &&
-                                p1.limits.maxFragmentOutputAttachments == 1u &&
+                                (rendering.enabled ? (p1.limits.maxColorAttachments >= 4 && p1.limits.maxColorAttachments <= 8) : p1.limits.maxColorAttachments == 1) &&
+                                p1.limits.maxFragmentOutputAttachments == p1.limits.maxColorAttachments &&
                                 p1.limits.maxVertexInputAttributes == 16u &&
                                 p1.limits.maxVertexInputBindings == 16u &&
                                 p1.limits.sparseAddressSpaceSize == 0u &&

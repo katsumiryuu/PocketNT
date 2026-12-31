@@ -89,3 +89,50 @@ i32 rendering_command(Op op, const u8* in, u32 size, std::vector<u8>& out) {
     cs->rendering = formats;
     return reply(out, VK_SUCCESS);
 }
+
+bool pipeline_attachments(const LogicalDeviceState& dev, const CreateGraphicsPipelineReq& q,
+                          VkFormat* colors, VkPipelineColorBlendAttachmentState* blend,
+                          VkPipelineDepthStencilStateCreateInfo& ds) {
+    const auto& f = q.formats;
+    auto supports = [&](u32 fmt, VkFormatFeatureFlags mask) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(dev.gpu, VkFormat(fmt), &props);
+        return (props.optimalTilingFeatures & mask) == mask;
+    };
+    for (u32 i = 0; i < f.count; ++i) {
+        const auto& b = q.blend[i];
+        if ((b.mask & ~15u) || (i && std::memcmp(&b, q.blend, sizeof(b)))) return false;
+        blend[i].colorWriteMask = b.mask;
+        if (b.enabled) {
+            if (b.src > 14 || b.dst > 14 || b.src_alpha > 14 || b.dst_alpha > 14 || b.op > 4 || b.alpha_op > 4)
+                return false;
+            blend[i] = {VK_TRUE, VkBlendFactor(b.src), VkBlendFactor(b.dst), VkBlendOp(b.op),
+                        VkBlendFactor(b.src_alpha), VkBlendFactor(b.dst_alpha), VkBlendOp(b.alpha_op), b.mask};
+        }
+        if (q.render_pass) continue;
+        const u32 fmt = f.colors[i];
+        if (fmt && (fmt > VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || !(dev.limits.framebufferColorSampleCounts & f.samples) ||
+            !supports(fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                (b.enabled ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0)))) return false;
+        colors[i] = VkFormat(fmt);
+    }
+    if (f.depth && (f.depth < VK_FORMAT_D16_UNORM || f.depth > VK_FORMAT_D32_SFLOAT_S8_UINT ||
+        f.depth == VK_FORMAT_S8_UINT || !(dev.limits.framebufferDepthSampleCounts & f.samples) ||
+        !supports(f.depth, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) return false;
+    if (f.stencil && (f.stencil < VK_FORMAT_S8_UINT || f.stencil > VK_FORMAT_D32_SFLOAT_S8_UINT ||
+        !(dev.limits.framebufferStencilSampleCounts & f.samples) || (f.depth && f.depth != f.stencil) ||
+        !supports(f.stencil, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) return false;
+    const auto& d = q.depth;
+    if (d.test && d.compare > VK_COMPARE_OP_ALWAYS) return false;
+    ds.depthTestEnable = !!d.test;
+    ds.depthWriteEnable = !!d.write;
+    ds.depthCompareOp = d.test ? VkCompareOp(d.compare) : VK_COMPARE_OP_ALWAYS;
+    ds.stencilTestEnable = !!d.stencil;
+    auto face = [](StencilFace s, VkStencilOpState& dst) {
+        if (s.fail > 7 || s.pass > 7 || s.depth_fail > 7 || s.compare > 7) return false;
+        dst = {VkStencilOp(s.fail), VkStencilOp(s.pass), VkStencilOp(s.depth_fail), VkCompareOp(s.compare),
+               s.compare_mask, s.write_mask, s.reference};
+        return true;
+    };
+    return !d.stencil || (face(d.front, ds.front) && face(d.back, ds.back));
+}

@@ -340,6 +340,8 @@ struct PipelineLayoutState {
 };
 
 struct PipelineState {
+    RenderingFormats formats{};
+    bool dynamic = false;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -362,6 +364,14 @@ struct CommandBufferState {
     u64 active_rp = 0;
     bool dynamic = false;
     RenderingFormats rendering{};
+    bool bound_dynamic = false;
+    RenderingFormats pipeline_formats{};
+    bool compatible() const {
+        if (!dynamic) return active_rp && !bound_dynamic;
+        auto f = rendering;
+        if (!f.samples) f.samples = pipeline_formats.samples;
+        return bound_dynamic && pipeline_formats == f;
+    }
     bool inside() const { return active_rp || dynamic; }
     std::vector<PendingLayoutOp> pending_layouts;
 };
@@ -629,8 +639,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->exposed_limits.maxVertexInputAttributes = std::min(kVertexSlots, st->props.limits.maxVertexInputAttributes);
             st->exposed_limits.maxVertexInputBindings = std::min(kVertexSlots, st->props.limits.maxVertexInputBindings);
             st->exposed_limits.maxViewports = 1;
-            st->exposed_limits.maxColorAttachments = 1;
-            st->exposed_limits.maxFragmentOutputAttachments = 1;
+            st->exposed_limits.maxColorAttachments = (st->ext_features.bridge_vk13 & kRendering) ?
+                std::min({kColors, st->props.limits.maxColorAttachments, st->props.limits.maxFragmentOutputAttachments}) : 1;
+            st->exposed_limits.maxFragmentOutputAttachments = (st->ext_features.bridge_vk13 & kRendering) ?
+                std::min({kColors, st->props.limits.maxColorAttachments, st->props.limits.maxFragmentOutputAttachments}) : 1;
             if ((st->allowed_features_lo & (1ull << 9)) != 0) {
                 st->exposed_limits.maxDrawIndirectCount =
                     std::min<u32>(std::max<u32>(1u, st->props.limits.maxDrawIndirectCount), kMaxDrawIndirectCount);
@@ -1755,8 +1767,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto los = pipeline_layouts.get(req.layout);
             auto vsh = shaders.get(req.vert_shader);
             auto fsh = shaders.get(req.frag_shader);
-            if (!rps || !los || !vsh || !fsh) return -1;
-            if (rps->owner_device != req.device || los->owner_device != req.device ||
+            if ((req.render_pass && !rps) || !los || !vsh || !fsh) return -1;
+            if ((rps && rps->owner_device != req.device) || los->owner_device != req.device ||
                 vsh->owner_device != req.device || fsh->owner_device != req.device) return -1;
             VkPipelineShaderStageCreateInfo stages[2]{};
             stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1816,21 +1828,20 @@ struct VulkanDaemon final : ControlHandler, Backend {
             rs.lineWidth = req.line_width;
             VkPipelineMultisampleStateCreateInfo ms{};
             ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-            VkPipelineColorBlendAttachmentState cba{};
-            const auto& b = req.blend;
-            if (b.mask & ~15u) return -1;
-            cba.colorWriteMask = b.mask;
-            if (b.enabled) {
-                if (b.src > 14 || b.dst > 14 || b.src_alpha > 14 || b.dst_alpha > 14 || b.op > 4 || b.alpha_op > 4)
-                    return -1;
-                cba = {VK_TRUE, VkBlendFactor(b.src), VkBlendFactor(b.dst), VkBlendOp(b.op),
-                       VkBlendFactor(b.src_alpha), VkBlendFactor(b.dst_alpha), VkBlendOp(b.alpha_op), b.mask};
-            }
-            VkPipelineColorBlendStateCreateInfo cb{};
-            cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-            cb.attachmentCount = 1;
-            cb.pAttachments = &cba;
+            const auto& f = req.formats;
+            if (!f.samples || f.samples > 64 || (f.samples & (f.samples - 1)) || f.count > dev->limits.maxColorAttachments ||
+                (rps && (f.count != 1 || f.samples != 1 || f.depth || f.stencil)) ||
+                (!rps && !(dev->enabled & kRendering))) return -1;
+            ms.rasterizationSamples = VkSampleCountFlagBits(f.samples);
+            VkFormat formats[kColors]{};
+            VkPipelineColorBlendAttachmentState cba[kColors]{};
+            VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = f.count;
+            cb.pAttachments = cba;
+            VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                nullptr, 0, f.count, formats, VkFormat(f.depth), VkFormat(f.stencil)};
+            VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            if (!pipeline_attachments(*dev, req, formats, cba, ds)) return -1;
             VkGraphicsPipelineCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
             std::memcpy(cb.blendConstants, req.constants, sizeof(req.constants));
@@ -1849,16 +1860,20 @@ struct VulkanDaemon final : ControlHandler, Backend {
             pci.pMultisampleState = &ms;
             pci.pColorBlendState = &cb;
             pci.layout = los->layout;
-            pci.renderPass = rps->rp;
+            if (rps) pci.renderPass = rps->rp;
+            else pci.pNext = &rendering;
+            if (f.depth || f.stencil) pci.pDepthStencilState = &ds;
             VkPipeline pl = VK_NULL_HANDLE;
-            if (vkCreateGraphicsPipelines(rps->device, VK_NULL_HANDLE, 1, &pci, nullptr, &pl) != VK_SUCCESS || pl == VK_NULL_HANDLE)
+            if (vkCreateGraphicsPipelines(dev->device, VK_NULL_HANDLE, 1, &pci, nullptr, &pl) != VK_SUCCESS || pl == VK_NULL_HANDLE)
                 return -1;
             auto st = std::make_shared<PipelineState>();
             st->owner_device = req.device;
-            st->device = rps->device;
+            st->device = dev->device;
             st->pipeline = pl;
+            st->dynamic = !rps;
+            st->formats = f;
             const u64 h = pipelines.insert(std::move(st));
-            if (!h) { vkDestroyPipeline(rps->device, pl, nullptr); return -1; }
+            if (!h) { vkDestroyPipeline(dev->device, pl, nullptr); return -1; }
             out.resize(sizeof(u64));
             std::memcpy(out.data(), &h, sizeof(h));
             return 0;
@@ -1923,6 +1938,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->active_fb = 0;
             st->active_rp = 0;
             st->dynamic = false;
+            st->bound_dynamic = false;
             st->pending_layouts.clear();
             if (auto ps = command_pools.get(st->pool_handle)) st->pool_gen = ps->reset_gen;
             return 0;
@@ -1991,6 +2007,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.cmd);
             auto pl = pipelines.get(req.pipeline);
             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
+            if (req.bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                cs->bound_dynamic = pl->dynamic;
+                cs->pipeline_formats = pl->formats;
+            }
             vkCmdBindPipeline(cs->cmd, static_cast<VkPipelineBindPoint>(req.bind_point), pl->pipeline);
             return 0;
         }
@@ -2000,6 +2020,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
             if (!cs || cs->owner_device != req.device) return -1;
+            if (!cs->compatible()) return -1;
             vkCmdDraw(cs->cmd, req.vertex_count, req.instance_count, req.first_vertex, req.first_instance);
             return 0;
         }
@@ -2009,6 +2030,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto cs = command_buffers.get(req.cmd);
             if (!cs || cs->owner_device != req.device) return -1;
+            if (!cs->compatible()) return -1;
             vkCmdDrawIndexed(cs->cmd, req.index_count, req.instance_count, req.first_index, req.vertex_offset,
                              req.first_instance);
             return 0;
@@ -2036,6 +2058,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 const u64 last_span = static_cast<u64>(req.draw_count - 1u) * static_cast<u64>(req.stride);
                 if (last_span > buf->size - req.offset - cmd_size) return -1;
             }
+            if (!cs->compatible()) return -1;
             if (op == Op::CmdDrawIndirect) {
                 vkCmdDrawIndirect(cs->cmd, buf->buffer, req.offset, req.draw_count, req.stride);
             } else {

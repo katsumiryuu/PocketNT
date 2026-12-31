@@ -1,3 +1,5 @@
 layout, stage and vertex guards: ok
 legacy vertex, push, dynamic scissor and blend pixels: ok
+rendering feature, aliases and negative guards: ok
+dynamic MRT, load/store, depth-stencil and 4x resolve pixels: ok
 [exit 0]
