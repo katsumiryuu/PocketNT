@@ -39,6 +39,12 @@ struct Compute {
 };
 struct SpecEntry { u32 id, offset, size; };
 static_assert(sizeof(Compute)==56 && sizeof(SpecEntry)==12);
+enum TransferOp : u32 { ImageCopy, Blit, Resolve, Color, Depth, Fill, Update };
+struct Transfer {
+    u64 device, cmd, src, dst, offset, size;
+    u32 op, src_layout, dst_layout, filter, value[4];
+};
+static_assert(sizeof(Transfer)==80);
 struct SemCreate { u64 device, initial; u32 timeline, reserved; };
 struct SemValue { u64 device, semaphore, value; };
 struct SemWait { u64 device; u32 count, any; };

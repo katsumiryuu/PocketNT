@@ -223,6 +223,7 @@ enum class Op : u32 {
     CmdBeginRendering = 104,
     CmdEndRendering = 105,
     Compute = 107,
+    Transfer = 108,
     CmdDynamicState = 106,
 };
 
@@ -1033,6 +1034,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::Dependency:
     case Op::Event:
     case Op::Compute:
+    case Op::Transfer:
     case Op::CmdDynamicState:
     case Op::CmdBeginRendering:
     case Op::CmdEndRendering:

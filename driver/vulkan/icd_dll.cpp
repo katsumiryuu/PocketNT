@@ -1542,7 +1542,7 @@ void VKAPI_CALL pnt_vkCmdCopyBuffer(VkInstance cmd, uint64_t srcBuffer, uint64_t
         for (uint32_t i = 0; i < regionCount; ++i) {
             pntvk::CmdCopyBufferReq req{obj->owner_device, obj->remote_handle, srcBuffer, dstBuffer,
                                         pRegions[i].srcOffset, pRegions[i].dstOffset, pRegions[i].size};
-            (void)c->cmd_copy_buffer(req);
+            if (!c->cmd_copy_buffer(req)) obj->recording_error = true;
         }
     }
 }
@@ -1579,7 +1579,7 @@ void VKAPI_CALL pnt_vkCmdCopyImageToBuffer(VkInstance cmd, uint64_t srcImage, ui
                                            r.bufferImageHeight, srcImageLayout, r.imageSubresource.aspectMask, r.imageSubresource.mipLevel,
                                            r.imageSubresource.baseArrayLayer, r.imageSubresource.layerCount, r.imageOffset.x, r.imageOffset.y,
                                            r.imageOffset.z, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth, 0};
-        (void)c->cmd_copy_image_to_buffer(req);
+        if (!c->cmd_copy_image_to_buffer(req)) obj->recording_error = true;
     }
 }
 
@@ -2211,9 +2211,11 @@ void VKAPI_CALL pnt_vkCmdCopyBufferToImage(VkInstance cmd, uint64_t srcBuffer, u
             r.imageSubresource.mipLevel, r.imageSubresource.baseArrayLayer, r.imageSubresource.layerCount,
             r.imageOffset.x, r.imageOffset.y, r.imageOffset.z,
             r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth, 0};
-        (void)c->cmd_copy_buffer_to_image(req);
+        if (!c->cmd_copy_buffer_to_image(req)) obj->recording_error = true;
     }
 }
+
+#include "transfer_guest.inc"
 
 void VKAPI_CALL pnt_vkCmdPipelineBarrier(VkInstance cmd, VkFlags srcStageMask, VkFlags dstStageMask, VkFlags,
                                          uint32_t, const void*, uint32_t, const void*,
@@ -2802,6 +2804,19 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
     if (!std::strcmp(name, "vkCmdDispatchIndirect")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatchIndirect);
     if (!std::strcmp(name, "vkCreateBufferView")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateBufferView);
     if (!std::strcmp(name, "vkDestroyBufferView")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyBufferView);
+    if (!std::strcmp(name, "vkCmdCopyImage")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImage);
+    if (!std::strcmp(name, "vkCmdBlitImage")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBlitImage);
+    if (!std::strcmp(name, "vkCmdResolveImage")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResolveImage);
+    if (!std::strcmp(name, "vkCmdClearColorImage")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearColorImage);
+    if (!std::strcmp(name, "vkCmdClearDepthStencilImage")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearDepthStencilImage);
+    if (!std::strcmp(name, "vkCmdFillBuffer")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdFillBuffer);
+    if (!std::strcmp(name, "vkCmdUpdateBuffer")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdUpdateBuffer);
+    if (!std::strcmp(name, "vkCmdCopyBuffer2") || !std::strcmp(name, "vkCmdCopyBuffer2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBuffer2);
+    if (!std::strcmp(name, "vkCmdCopyImage2") || !std::strcmp(name, "vkCmdCopyImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImage2);
+    if (!std::strcmp(name, "vkCmdBlitImage2") || !std::strcmp(name, "vkCmdBlitImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBlitImage2);
+    if (!std::strcmp(name, "vkCmdResolveImage2") || !std::strcmp(name, "vkCmdResolveImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResolveImage2);
+    if (!std::strcmp(name, "vkCmdCopyBufferToImage2") || !std::strcmp(name, "vkCmdCopyBufferToImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBufferToImage2);
+    if (!std::strcmp(name, "vkCmdCopyImageToBuffer2") || !std::strcmp(name, "vkCmdCopyImageToBuffer2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImageToBuffer2);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)

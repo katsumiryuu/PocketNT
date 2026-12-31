@@ -740,6 +740,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
 #include "submit_host.inc"
 #include "rendering_host.inc"
 #include "compute_host.inc"
+#include "transfer_host.inc"
 #include "query_host.inc"
 #include "dependency_host.inc"
 
@@ -1964,6 +1965,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->recording = false;
             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
         }
+        case Op::Transfer: return transfer_command({in, in_size}, out);
         case Op::Compute: return compute_command({in, in_size}, out);
         case Op::CmdDynamicState: {
             if (in_size != sizeof(DynamicReq)) return -1;
