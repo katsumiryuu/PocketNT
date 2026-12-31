@@ -17,7 +17,7 @@ for unit in tests/vulkan/daemon.cpp driver/vulkan/{daemon_loop,server_dispatch,i
     "${cxx[@]}" -c "$unit" -o "$obj"
     objects+=("$obj")
 done
-for test in vk_modern vk_rendering; do
+for test in vk_modern vk_rendering vk_resources; do
     "${cxx[@]}" "${objects[@]}" "tests/guest/src/$test.cpp" -l:libvulkan.so.1 -o "$out/$test"
     timeout 45 "$out/$test"
 done

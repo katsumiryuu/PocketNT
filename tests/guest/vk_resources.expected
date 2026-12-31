@@ -1,0 +1,6 @@
+compute limits, specialization guard and pool exhaustion: ok
+template, descriptor copy, dynamic offset, texels and both dispatches: ok
+free, reset, stale handle and pool reuse: ok
+copy2, blit2, resolve2, color and depth readback: ok
+nested pNext and indirect bounds guards: ok
+[exit 0]

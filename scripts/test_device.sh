@@ -146,7 +146,7 @@ if command -v zig >/dev/null; then
     guest vk_sync -luser32 -lgdi32
     guest vk_caps -luser32 -lgdi32
     guest vk_indirect
-    if [[ " ${names[*]} " == *" vk_modern "* || " ${names[*]} " == *" vk_rendering "* ]]; then
+    if [[ " ${names[*]} " == *" vk_modern "* || " ${names[*]} " == *" vk_rendering "* || " ${names[*]} " == *" vk_resources "* ]]; then
         # The test uses the NDK Vulkan ABI as an independent reference for all guest widths.
         ndk=${ANDROID_NDK_HOME:-}
         if [[ -z "$ndk" ]]; then
@@ -155,6 +155,7 @@ if command -v zig >/dev/null; then
         ./scripts/vk_test_headers.sh "$ndk"
         guest vk_modern -Ibuild/vk-test/include -std=c++20
         guest vk_rendering -Ibuild/vk-test/include -std=c++20
+        guest vk_resources -Ibuild/vk-test/include -std=c++20
     fi
     guest workgroup -lnetapi32
     guest clock -lapi-ms-win-core-realtime-l1-1-1
