@@ -379,7 +379,7 @@ int main() {
     check("features2 pNext safe", vk11_clean && vk12_clean && vk13_clean && r2_clean && sdp_consistent && unk_intact && pnext_canaries);
 
     const bool has_mdi = (f1.f[9] != 0);
-    const bool limits_audited = p1.limits.maxPushConstantsSize == 0u &&
+    const bool limits_audited = p1.limits.maxPushConstantsSize == 128u &&
                                 p1.limits.maxViewports == 1u &&
                                 p1.limits.maxColorAttachments == 1u &&
                                 p1.limits.maxFragmentOutputAttachments == 1u &&

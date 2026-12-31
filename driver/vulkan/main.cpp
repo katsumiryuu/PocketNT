@@ -326,6 +326,7 @@ struct FramebufferState {
 };
 
 struct PipelineLayoutState {
+    std::vector<VkPushConstantRange> ranges;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -608,7 +609,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     st->exposed_limits.timestampComputeAndGraphics = VK_FALSE;
             }
             st->exposed_limits.sparseAddressSpaceSize = 0;
-            st->exposed_limits.maxPushConstantsSize = 0;
+            st->exposed_limits.maxPushConstantsSize = std::min(kPushBytes, st->props.limits.maxPushConstantsSize);
             st->exposed_limits.maxBoundDescriptorSets =
                 std::min<u32>(st->exposed_limits.maxBoundDescriptorSets, kMaxPipelineDescriptorSetLayouts);
             st->exposed_limits.maxVertexInputAttributes = 0;
@@ -1638,7 +1639,28 @@ struct VulkanDaemon final : ControlHandler, Backend {
             vkDestroyFramebuffer(st->device, st->fb, nullptr);
             return 0;
         }
+        case Op::CmdPushConstants: {
+            if (in_size != sizeof(PushReq)) return -1;
+            PushReq q{};
+            std::memcpy(&q, in, sizeof(q));
+            auto cs = command_buffers.get(q.cmd);
+            auto lo = pipeline_layouts.get(q.layout);
+            const auto& r = q.range;
+            if (!cs || !lo || cs->owner_device != q.device || lo->owner_device != q.device || !r.valid()) return -1;
+            u32 covered = 0;
+            for (auto range : lo->ranges) {
+                if (range.offset >= r.offset + r.size || r.offset >= range.offset + range.size) continue;
+                if ((range.stageFlags & ~r.stages) || r.offset < range.offset ||
+                    r.offset + r.size > range.offset + range.size) return -1;
+                covered |= range.stageFlags;
+            }
+            if (covered != r.stages) return -1;
+            vkCmdPushConstants(cs->cmd, lo->layout, r.stages, r.offset, r.size, q.data);
+            return reply(out, VK_SUCCESS);
+        }
         case Op::CreatePipelineLayout: {
+            std::vector<VkPushConstantRange> ranges;
+            if (in_size != sizeof(u64) && in_size != sizeof(CreatePipelineLayoutReq)) return -1;
             u64 dh = 0;
             std::vector<VkDescriptorSetLayout> set_layouts;
             if (in_size >= sizeof(CreatePipelineLayoutReq)) {
@@ -1646,6 +1668,14 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 std::memcpy(&req, in, sizeof(req));
                 if (req.set_layout_count > kMaxPipelineDescriptorSetLayouts) return -1;
                 dh = req.device;
+                if (req.range_count > kPushRanges) return -1;
+                u32 used = 0;
+                for (u32 i = 0; i < req.range_count; ++i) {
+                    auto r = req.ranges[i];
+                    if (!r.valid() || (used & r.stages)) return -1;
+                    used |= r.stages;
+                    ranges.push_back({r.stages, r.offset, r.size});
+                }
                 set_layouts.reserve(req.set_layout_count);
                 for (u32 i = 0; i < req.set_layout_count; ++i) {
                     auto ls = descriptor_set_layouts.get(req.set_layouts[i]);
@@ -1659,6 +1689,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (!dev) return -1;
             VkPipelineLayoutCreateInfo lci{};
             lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            lci.pushConstantRangeCount = static_cast<u32>(ranges.size());
+            lci.pPushConstantRanges = ranges.data();
             lci.setLayoutCount = static_cast<u32>(set_layouts.size());
             lci.pSetLayouts = set_layouts.empty() ? nullptr : set_layouts.data();
             VkPipelineLayout lo = VK_NULL_HANDLE;
@@ -1667,6 +1699,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = dh;
             st->device = dev->device;
             st->layout = lo;
+            st->ranges = std::move(ranges);
             const u64 h = pipeline_layouts.insert(std::move(st));
             if (!h) { vkDestroyPipelineLayout(dev->device, lo, nullptr); return -1; }
             out.resize(sizeof(u64));

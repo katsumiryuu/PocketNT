@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 6;  // modern synchronization and queries
+constexpr u32 kProtocolVersion = 7;  // graphics pipeline and push constants
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
@@ -219,6 +219,7 @@ enum class Op : u32 {
     Event = 100,
     QueryPool = 101,
     BeginPresent = 102,
+    CmdPushConstants = 103,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -715,13 +716,32 @@ constexpr u32 kMaxDescriptorSetBindings = 16;
 constexpr u32 kMaxDescriptorPoolSizes = 16;
 constexpr u32 kMaxBoundDescriptorSets = 8;
 
+constexpr u32 kPushBytes = 128;
+constexpr u32 kPushRanges = 3;
+struct PushRange {
+    u32 stages, offset, size;
+    bool valid() const {
+        return stages && !(stages & ~0x31u) && size && size <= kPushBytes &&
+               offset <= kPushBytes - size && !((offset | size) & 3);
+    }
+};
+struct PushReq {
+    u64 device, cmd, layout;
+    PushRange range;
+    u32 reserved;
+    u32 data[kPushBytes / 4];
+};
+static_assert(sizeof(PushReq) == 168);
+
 struct CreatePipelineLayoutReq {
     u64 device;
     u32 set_layout_count;
-    u32 reserved;
+    u32 range_count;
     u64 set_layouts[kMaxPipelineDescriptorSetLayouts];
+    PushRange ranges[kPushRanges];
+    u32 reserved;
 };
-static_assert(sizeof(CreatePipelineLayoutReq) == 80);
+static_assert(sizeof(CreatePipelineLayoutReq) == 120);
 
 struct CreateSamplerReq {
     u64 device;
@@ -971,6 +991,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::SubmitBatch:
     case Op::Dependency:
     case Op::Event:
+    case Op::CmdPushConstants:
     case Op::BeginPresent:
     case Op::QueryPool: return 0;  // control socket only
     case Op::AllocateMemory: return sizeof(AllocateMemoryCmd);

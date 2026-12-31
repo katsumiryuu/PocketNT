@@ -1203,19 +1203,22 @@ void VKAPI_CALL pnt_vkDestroyFramebuffer(VkInstance device, uint64_t fb, const v
 
 VkResult VKAPI_CALL pnt_vkCreatePipelineLayout(VkInstance device, const VkPipelineLayoutCreateInfoAbi* ci, const void*, uint64_t* pLayout) {
     if (!device || !ci || !pLayout) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci->setLayoutCount > pntvk::kMaxPipelineDescriptorSetLayouts || ci->pushConstantRangeCount != 0)
+    if (ci->setLayoutCount > pntvk::kMaxPipelineDescriptorSetLayouts || ci->pushConstantRangeCount > pntvk::kPushRanges ||
+        ci->pNext || ci->flags || (ci->pushConstantRangeCount && !ci->pPushConstantRanges))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (ci->setLayoutCount && !ci->pSetLayouts) return VK_ERROR_INITIALIZATION_FAILED;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* dev = reinterpret_cast<DispatchableObject*>(device);
     pntvk::u64 h = 0;
-    if (ci->setLayoutCount == 0) {
+    if (!ci->setLayoutCount && !ci->pushConstantRangeCount) {
         if (!c->create_pipeline_layout(dev->remote_handle, h)) return VK_ERROR_INITIALIZATION_FAILED;
     } else {
         pntvk::CreatePipelineLayoutReq req{};
         req.device = dev->remote_handle;
         req.set_layout_count = ci->setLayoutCount;
+        req.range_count = ci->pushConstantRangeCount;
+        if (req.range_count) std::memcpy(req.ranges, ci->pPushConstantRanges, req.range_count * sizeof(req.ranges[0]));
         for (uint32_t i = 0; i < ci->setLayoutCount; ++i) req.set_layouts[i] = ci->pSetLayouts[i];
         if (!c->create_pipeline_layout(req, h)) return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -1529,6 +1532,18 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
 }
 
 #include "submit_guest.inc"
+
+void VKAPI_CALL pnt_vkCmdPushConstants(void* cmd, u64 layout, u32 stages, u32 offset, u32 size, const void* data) {
+    auto* c = static_cast<DispatchableObject*>(cmd);
+    if (!c) return;
+    pntvk::PushReq req{c->owner_device, c->remote_handle, layout, {stages, offset, size}, 0, {}};
+    if (!layout || !data || !req.range.valid()) {
+        c->recording_error = true;
+        return;
+    }
+    std::memcpy(req.data, data, size);
+    if (single_rpc(pntvk::Op::CmdPushConstants, req) != VK_SUCCESS) c->recording_error = true;
+}
 #include "query_guest.inc"
 #include "dependency_guest.inc"
 
@@ -2684,6 +2699,8 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdBindIndexBuffer);
     if (std::strcmp(name, "vkCmdCopyBuffer") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBuffer);
+    if (!std::strcmp(name, "vkCmdPushConstants"))
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetViewport);
     if (std::strcmp(name, "vkCmdSetScissor") == 0)
