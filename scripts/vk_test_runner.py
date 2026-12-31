@@ -10,7 +10,7 @@ def write_runner(root, commit):
     tests = sorted(p.stem for p in (Path(__file__).resolve().parents[1] / 'tests/guest').glob('vk_*.expected'))
     header = f'PocketNT 1C.5 protocol v7 clean-gamepad {commit}'
     lines = ['@echo off', f'rem {header}', 'cd /d "%~dp0"', 'if not exist logs mkdir logs',
-             f'echo {header}>logs\\summary.log']
+             f'echo {header} RUN>logs\\summary.log']
     for abi in ('arm64', 'x64', 'x86'):
         for test in tests:
             if not (root / abi / (test + '.exe')).is_file():
