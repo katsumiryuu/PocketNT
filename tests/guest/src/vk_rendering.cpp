@@ -237,7 +237,13 @@ int main() {
     VkClearValue blue{};
     blue.color.float32[2] = blue.color.float32[3] = 1;
     VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,frame,{{0,0},{side,side}},1,&blue};
+    LOAD(vkCmdClearAttachments); CHECK(vkCmdClearAttachments);
+    VkClearValue black{};
+    rp.pClearValues=&black;
     vkCmdBeginRenderPass(cmd,&rp,VK_SUBPASS_CONTENTS_INLINE);
+    VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT,0,blue};
+    VkClearRect whole{rp.renderArea,0,1};
+    vkCmdClearAttachments(cmd,1,&clear,1,&whole);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd,1,1,&buf,&offset);

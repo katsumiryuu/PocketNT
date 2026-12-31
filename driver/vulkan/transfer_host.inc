@@ -10,7 +10,32 @@ i32 transfer_command(wire::Reader r,std::vector<u8>& out) {
     wire::Transfer q{};
     if (!r.get(q)) return -1;
     auto c=command_buffers.get(q.cmd);
-    if (!c || !c->recording || c->inside() || c->owner_device!=q.device) return -1;
+    if (!c || !c->recording || c->owner_device!=q.device) return -1;
+    if (q.op==wire::ClearAttachments) {
+        static_assert(sizeof(VkClearAttachment)==24 && sizeof(VkClearRect)==24);
+        if (!c->inside() || !q.offset || !q.size || q.offset>r.left/24 || q.size>r.left/24 ||
+            (q.offset+q.size)*24!=r.left) return -1;
+        std::vector<VkClearAttachment> targets(q.offset);
+        std::vector<VkClearRect> rects(q.size);
+        for (auto& a:targets) {
+            if (!r.get(a)) return -1;
+            if (a.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT) {
+                if (c->dynamic ? (a.colorAttachment>=c->rendering.count || !c->rendering.colors[a.colorAttachment])
+                               : a.colorAttachment!=0) return -1;
+            } else if (!c->dynamic || !a.aspectMask || (a.aspectMask & ~6u) ||
+                       ((a.aspectMask & 2) && !c->rendering.depth) || ((a.aspectMask & 4) && !c->rendering.stencil)) return -1;
+        }
+        for (auto& v:rects) {
+            if (!r.get(v) || !v.layerCount || v.baseArrayLayer>=c->layers || v.layerCount>c->layers-v.baseArrayLayer ||
+                v.rect.offset.x<c->area.offset.x || v.rect.offset.y<c->area.offset.y ||
+                !v.rect.extent.width || !v.rect.extent.height ||
+                u64(v.rect.offset.x)+v.rect.extent.width>u64(c->area.offset.x)+c->area.extent.width ||
+                u64(v.rect.offset.y)+v.rect.extent.height>u64(c->area.offset.y)+c->area.extent.height) return -1;
+        }
+        vkCmdClearAttachments(c->cmd,u32(q.offset),targets.data(),u32(q.size),rects.data());
+        return reply(out,VK_SUCCESS);
+    }
+    if (c->inside()) return -1;
     if (q.op==wire::Fill || q.op==wire::Update) {
         auto b=buffers.get(q.dst);
         if (!b || b->owner_device!=q.device || !(b->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||

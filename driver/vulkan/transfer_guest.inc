@@ -111,3 +111,20 @@ void VKAPI_CALL pnt_vkCmdBlitImage2(void* c,const Blit2* i) {
     std::vector<BlitAbi> v;
     if (unpack2(c,i,4,8,v)) pnt_vkCmdBlitImage(c,i->src,i->sl,i->dst,i->dl,i->count,v.data(),i->filter);
 }
+
+struct ClearTargetAbi { u32 aspects, index, clear[4]; };
+struct ClearRectAbi { VkRect2DAbi rect; u32 base, layers; };
+static_assert(sizeof(ClearTargetAbi)==24 && sizeof(ClearRectAbi)==24);
+void VKAPI_CALL pnt_vkCmdClearAttachments(void* cmd,u32 n,const ClearTargetAbi* targets,u32 count,const ClearRectAbi* rects) {
+    auto* c=static_cast<DispatchableObject*>(cmd);
+    if (!c) return;
+    if (!targets || !rects || !n || !count || u64(n)+count>(pntvk::kMaxQueryBytes-sizeof(wire::Transfer))/24) {
+        c->recording_error=true;
+        return;
+    }
+    wire::Writer w;
+    w.put(wire::Transfer{c->owner_device,c->remote_handle,0,0,n,count,wire::ClearAttachments});
+    for (u32 i=0;i<n;++i) w.put(targets[i]);
+    for (u32 i=0;i<count;++i) w.put(rects[i]);
+    if (rpc(pntvk::Op::Transfer,w)) c->recording_error=true;
+}

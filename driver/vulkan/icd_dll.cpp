@@ -2773,6 +2773,7 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
     if (!std::strcmp(name, "vkCreateDescriptorUpdateTemplate") || !std::strcmp(name, "vkCreateDescriptorUpdateTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorUpdateTemplate);
     if (!std::strcmp(name, "vkDestroyDescriptorUpdateTemplate") || !std::strcmp(name, "vkDestroyDescriptorUpdateTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorUpdateTemplate);
     if (!std::strcmp(name, "vkUpdateDescriptorSetWithTemplate") || !std::strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSetWithTemplate);
+    if (!std::strcmp(name, "vkCmdClearAttachments")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdClearAttachments);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)

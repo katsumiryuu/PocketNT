@@ -363,6 +363,8 @@ struct CommandBufferState {
     u64 pool_gen = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     std::pair<u64, u32> active_queries[3]{};
+    VkRect2D area{};
+    u32 layers=1;
     u64 active_fb = 0;
     u64 active_rp = 0;
     bool dynamic = false;
@@ -2016,6 +2018,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             bi.clearValueCount = 1;
             bi.pClearValues = &clear;
             vkCmdBeginRenderPass(cs->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+            cs->area=bi.renderArea;
+            cs->layers=1;
             cs->active_fb = req.framebuffer;
             cs->active_rp = req.render_pass;
             return 0;

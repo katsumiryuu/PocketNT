@@ -39,7 +39,7 @@ struct Compute {
 };
 struct SpecEntry { u32 id, offset, size; };
 static_assert(sizeof(Compute)==56 && sizeof(SpecEntry)==12);
-enum TransferOp : u32 { ImageCopy, Blit, Resolve, Color, Depth, Fill, Update };
+enum TransferOp : u32 { ImageCopy, Blit, Resolve, Color, Depth, Fill, Update, ClearAttachments };
 struct Transfer {
     u64 device, cmd, src, dst, offset, size;
     u32 op, src_layout, dst_layout, filter, value[4];

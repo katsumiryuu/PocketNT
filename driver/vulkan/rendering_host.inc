@@ -86,6 +86,8 @@ i32 rendering_command(Op op, const u8* in, u32 size, std::vector<u8>& out) {
                          q.layers, 0, q.count, colors, q.depth ? &depth : nullptr, q.stencil ? &stencil : nullptr};
     dev->fn.begin_rendering(cs->cmd, &info);
     cs->dynamic = true;
+    cs->area=info.renderArea;
+    cs->layers=q.layers;
     cs->rendering = formats;
     return reply(out, VK_SUCCESS);
 }
