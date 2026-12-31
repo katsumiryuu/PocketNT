@@ -224,6 +224,8 @@ enum class Op : u32 {
     CmdEndRendering = 105,
     Compute = 107,
     Transfer = 108,
+    DescriptorBatch = 109,
+    DescriptorCopy = 110,
     CmdDynamicState = 106,
 };
 
@@ -754,7 +756,7 @@ struct QueuePresentReq {
 static_assert(sizeof(QueuePresentReq) == 32);
 
 constexpr u32 kMaxPipelineDescriptorSetLayouts = 8;
-constexpr u32 kMaxDescriptorSetBindings = 16;
+constexpr u32 kMaxDescriptorSetBindings = 64;
 constexpr u32 kMaxDescriptorPoolSizes = 16;
 constexpr u32 kMaxBoundDescriptorSets = 8;
 
@@ -819,8 +821,10 @@ struct CreateDescriptorSetLayoutReq {
     u32 flags;
     u32 binding_count;
     DescriptorSetLayoutBindingPayload bindings[kMaxDescriptorSetBindings];
+    u32 immutable[kMaxDescriptorSetBindings]; // one-based index, zero means mutable
+    u64 samplers[256];
 };
-static_assert(sizeof(CreateDescriptorSetLayoutReq) == 16 + 16 * kMaxDescriptorSetBindings);
+static_assert(sizeof(CreateDescriptorSetLayoutReq) == 2064 + 20 * kMaxDescriptorSetBindings);
 
 struct DescriptorPoolSizePayload {
     u32 type;
@@ -886,10 +890,11 @@ struct CmdBindDescriptorSetsReq {
     u32 pipeline_bind_point;
     u32 first_set;
     u32 set_count;
-    u32 reserved;
+    u32 dynamic_count;
     u64 sets[kMaxBoundDescriptorSets];
+    u32 offsets[256];
 };
-static_assert(sizeof(CmdBindDescriptorSetsReq) == 104);
+static_assert(sizeof(CmdBindDescriptorSetsReq) == 1128);
 
 struct CmdCopyBufferToImageReq {
     u64 device;
@@ -1035,6 +1040,8 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::Event:
     case Op::Compute:
     case Op::Transfer:
+    case Op::DescriptorBatch:
+    case Op::DescriptorCopy:
     case Op::CmdDynamicState:
     case Op::CmdBeginRendering:
     case Op::CmdEndRendering:

@@ -334,6 +334,7 @@ struct FramebufferState {
 };
 
 struct PipelineLayoutState {
+    std::vector<u64> sets;
     std::vector<VkPushConstantRange> ranges;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
@@ -387,18 +388,24 @@ struct SamplerState {
 };
 
 struct DescriptorSetLayoutState {
+    u64 layout_id=0;
+    CreateDescriptorSetLayoutReq info{};
+    u32 dynamic_count=0;
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
 };
 
 struct DescriptorPoolState {
+    u32 flags=0, capacity=0, used=0;
+    u64 remaining[11]{}, initial[11]{};
     u64 owner_device = 0;
     VkDevice device = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
 };
 
 struct DescriptorSetState {
+    std::shared_ptr<DescriptorSetLayoutState> layout;
     u64 owner_device = 0;
     u64 owner_pool = 0;
     VkDevice device = VK_NULL_HANDLE;
@@ -740,6 +747,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
 #include "submit_host.inc"
 #include "rendering_host.inc"
 #include "compute_host.inc"
+#include "descriptor_host.inc"
 #include "transfer_host.inc"
 #include "query_host.inc"
 #include "dependency_host.inc"
@@ -1714,6 +1722,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::vector<VkPushConstantRange> ranges;
             if (in_size != sizeof(u64) && in_size != sizeof(CreatePipelineLayoutReq)) return -1;
             u64 dh = 0;
+            std::vector<u64> layout_ids;
             std::vector<VkDescriptorSetLayout> set_layouts;
             if (in_size >= sizeof(CreatePipelineLayoutReq)) {
                 CreatePipelineLayoutReq req{};
@@ -1732,6 +1741,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 for (u32 i = 0; i < req.set_layout_count; ++i) {
                     auto ls = descriptor_set_layouts.get(req.set_layouts[i]);
                     if (!ls || ls->owner_device != dh) return -1;
+                    layout_ids.push_back(req.set_layouts[i]);
                     set_layouts.push_back(ls->layout);
                 }
             } else {
@@ -1751,6 +1761,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->owner_device = dh;
             st->device = dev->device;
             st->layout = lo;
+            st->sets = std::move(layout_ids);
             st->ranges = std::move(ranges);
             const u64 h = pipeline_layouts.insert(std::move(st));
             if (!h) { vkDestroyPipelineLayout(dev->device, lo, nullptr); return -1; }
@@ -2677,16 +2688,31 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (in_size < sizeof(CreateDescriptorSetLayoutReq)) return -1;
             CreateDescriptorSetLayoutReq req{};
             std::memcpy(&req, in, sizeof(req));
-            if (req.binding_count > kMaxDescriptorSetBindings) return -1;
+            if (req.flags || req.binding_count > kMaxDescriptorSetBindings) return -1;
             auto dev = devices.get(req.device);
             if (!dev) return -1;
+            VkSampler immutable[256]{};
+            u32 dynamic_count=0;
             std::vector<VkDescriptorSetLayoutBinding> bindings(req.binding_count);
             for (u32 i = 0; i < req.binding_count; ++i) {
                 bindings[i].binding = req.bindings[i].binding;
                 bindings[i].descriptorType = static_cast<VkDescriptorType>(req.bindings[i].descriptor_type);
                 bindings[i].descriptorCount = req.bindings[i].descriptor_count;
                 bindings[i].stageFlags = static_cast<VkShaderStageFlags>(req.bindings[i].stage_flags);
-                bindings[i].pImmutableSamplers = nullptr;
+                auto b=req.bindings[i];
+                if (b.descriptor_type>10 || b.descriptor_count>65536) return -1;
+                for (u32 j=0;j<i;++j) if (req.bindings[j].binding==b.binding) return -1;
+                if (b.descriptor_type==8 || b.descriptor_type==9) dynamic_count+=b.descriptor_count;
+                if (req.immutable[i]) {
+                    u32 at=req.immutable[i]-1;
+                    if (at>=256 || b.descriptor_count>256-at || b.descriptor_type>1) return -1;
+                    for (u32 k=0;k<b.descriptor_count;++k) {
+                        auto sampler=samplers.get(req.samplers[at+k]);
+                        if (!sampler || sampler->owner_device!=req.device) return -1;
+                        immutable[at+k]=sampler->sampler;
+                    }
+                    bindings[i].pImmutableSamplers=immutable+at;
+                }
             }
             VkDescriptorSetLayoutCreateInfo dci{};
             dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -2696,10 +2722,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
             if (vkCreateDescriptorSetLayout(dev->device, &dci, nullptr, &dsl) != VK_SUCCESS || dsl == VK_NULL_HANDLE) return -1;
             auto st = std::make_shared<DescriptorSetLayoutState>();
+            st->info=req;
+            st->dynamic_count=dynamic_count;
             st->owner_device = req.device;
             st->device = dev->device;
             st->layout = dsl;
-            const u64 h = descriptor_set_layouts.insert(std::move(st));
+            const u64 h = descriptor_set_layouts.insert(st);
+            st->layout_id=h;
             if (!h) { vkDestroyDescriptorSetLayout(dev->device, dsl, nullptr); return -1; }
             out.resize(sizeof(u64));
             std::memcpy(out.data(), &h, sizeof(h));
@@ -2719,11 +2748,12 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (in_size < sizeof(CreateDescriptorPoolReq)) return -1;
             CreateDescriptorPoolReq req{};
             std::memcpy(&req, in, sizeof(req));
-            if (req.pool_size_count > kMaxDescriptorPoolSizes) return -1;
+            if (!req.max_sets || (req.flags & ~1u) || req.pool_size_count > kMaxDescriptorPoolSizes) return -1;
             auto dev = devices.get(req.device);
             if (!dev) return -1;
             std::vector<VkDescriptorPoolSize> sizes(req.pool_size_count);
             for (u32 i = 0; i < req.pool_size_count; ++i) {
+                if (req.pool_sizes[i].type>10 || !req.pool_sizes[i].descriptor_count) return -1;
                 sizes[i].type = static_cast<VkDescriptorType>(req.pool_sizes[i].type);
                 sizes[i].descriptorCount = req.pool_sizes[i].descriptor_count;
             }
@@ -2736,6 +2766,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkDescriptorPool pool = VK_NULL_HANDLE;
             if (vkCreateDescriptorPool(dev->device, &pci, nullptr, &pool) != VK_SUCCESS || pool == VK_NULL_HANDLE) return -1;
             auto st = std::make_shared<DescriptorPoolState>();
+            st->capacity=req.max_sets;
+            st->flags=req.flags;
+            for (auto size:sizes) st->initial[size.type]+=size.descriptorCount;
+            std::memcpy(st->remaining,st->initial,sizeof(st->initial));
             st->owner_device = req.device;
             st->device = dev->device;
             st->pool = pool;
@@ -2764,96 +2798,19 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::memcpy(&req, in, sizeof(req));
             auto st = descriptor_pools.get(req.pool);
             if (!st || st->owner_device != req.device) return -1;
+            if (req.flags) return -1;
             const VkResult res = vkResetDescriptorPool(st->device, st->pool, req.flags);
             if (res != VK_SUCCESS) return -1;
+            st->used=0;
+            std::memcpy(st->remaining,st->initial,sizeof(st->initial));
             (void)descriptor_sets.take_if([&](const auto& o) {
                 return o.owner_device == req.device && o.owner_pool == req.pool;
             });
             return 0;
         }
-        case Op::AllocateDescriptorSet: {
-            if (in_size < sizeof(AllocateDescriptorSetReq)) return -1;
-            AllocateDescriptorSetReq req{};
-            std::memcpy(&req, in, sizeof(req));
-            auto ps = descriptor_pools.get(req.pool);
-            auto ls = descriptor_set_layouts.get(req.set_layout);
-            if (!ps || !ls || ps->owner_device != req.device || ls->owner_device != req.device) return -1;
-            VkDescriptorSetAllocateInfo ai{};
-            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            ai.descriptorPool = ps->pool;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &ls->layout;
-            VkDescriptorSet ds = VK_NULL_HANDLE;
-            if (vkAllocateDescriptorSets(ps->device, &ai, &ds) != VK_SUCCESS || ds == VK_NULL_HANDLE) return -1;
-            auto st = std::make_shared<DescriptorSetState>();
-            st->owner_device = req.device;
-            st->owner_pool = req.pool;
-            st->device = ps->device;
-            st->pool = ps->pool;
-            st->set = ds;
-            const u64 h = descriptor_sets.insert(std::move(st));
-            if (!h) {
-                (void)vkFreeDescriptorSets(ps->device, ps->pool, 1, &ds);
-                return -1;
-            }
-            out.resize(sizeof(u64));
-            std::memcpy(out.data(), &h, sizeof(h));
-            return 0;
-        }
-        case Op::FreeDescriptorSet: {
-            if (in_size < sizeof(FreeDescriptorSetReq)) return -1;
-            FreeDescriptorSetReq req{};
-            std::memcpy(&req, in, sizeof(req));
-            auto st = descriptor_sets.get(req.set);
-            if (!st || st->owner_device != req.device || st->owner_pool != req.pool) return -1;
-            descriptor_sets.erase(req.set);
-            return vkFreeDescriptorSets(st->device, st->pool, 1, &st->set) == VK_SUCCESS ? 0 : -1;
-        }
-        case Op::UpdateDescriptorSet: {
-            if (in_size < sizeof(UpdateDescriptorSetReq)) return -1;
-            UpdateDescriptorSetReq req{};
-            std::memcpy(&req, in, sizeof(req));
-            auto ds = descriptor_sets.get(req.dst_set);
-            if (!ds || ds->owner_device != req.device) return -1;
-            VkWriteDescriptorSet w{};
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = ds->set;
-            w.dstBinding = req.dst_binding;
-            w.dstArrayElement = req.dst_array_element;
-            w.descriptorCount = 1;
-            w.descriptorType = static_cast<VkDescriptorType>(req.descriptor_type);
-            VkDescriptorBufferInfo bi{};
-            VkDescriptorImageInfo ii{};
-            if (!req.is_image) {
-                if (req.range == 0) return -1;
-                auto buf = buffers.get(req.buffer);
-                if (!buf || buf->owner_device != req.device) return -1;
-                bi.buffer = buf->buffer;
-                bi.offset = req.offset;
-                bi.range = req.range;
-                w.pBufferInfo = &bi;
-            } else {
-                if (!req.sampler && !req.image_view) return -1;
-                VkSampler smp = VK_NULL_HANDLE;
-                VkImageView iv = VK_NULL_HANDLE;
-                if (req.sampler) {
-                    auto ss = samplers.get(req.sampler);
-                    if (!ss || ss->owner_device != req.device) return -1;
-                    smp = ss->sampler;
-                }
-                if (req.image_view) {
-                    auto vs = image_views.get(req.image_view);
-                    if (!vs || vs->owner_device != req.device) return -1;
-                    iv = vs->view;
-                }
-                ii.sampler = smp;
-                ii.imageView = iv;
-                ii.imageLayout = static_cast<VkImageLayout>(req.image_layout);
-                w.pImageInfo = &ii;
-            }
-            vkUpdateDescriptorSets(ds->device, 1, &w, 0, nullptr);
-            return 0;
-        }
+        case Op::DescriptorBatch: return descriptor_batch({in,in_size},out);
+        case Op::DescriptorCopy: return descriptor_copy({in,in_size},out);
+        case Op::UpdateDescriptorSet: return descriptor_write({in,in_size});
         case Op::CmdBindDescriptorSets: {
             if (in_size < sizeof(CmdBindDescriptorSetsReq)) return -1;
             CmdBindDescriptorSetsReq req{};
@@ -2862,16 +2819,22 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.cmd);
             auto lo = pipeline_layouts.get(req.pipeline_layout);
             if (!cs || !lo || cs->owner_device != req.device || lo->owner_device != req.device) return -1;
+            if (!cs->recording || !req.set_count || req.dynamic_count>256 || req.pipeline_bind_point>1 ||
+                req.first_set>lo->sets.size() || req.set_count>lo->sets.size()-req.first_set) return -1;
+            u32 dynamic_count=0;
             std::vector<VkDescriptorSet> sets;
             sets.reserve(req.set_count);
             for (u32 i = 0; i < req.set_count; ++i) {
                 auto ds = descriptor_sets.get(req.sets[i]);
                 if (!ds || ds->owner_device != req.device) return -1;
+                if (ds->layout->layout_id!=lo->sets[req.first_set+i]) return -1;
+                dynamic_count+=ds->layout->dynamic_count;
                 sets.push_back(ds->set);
             }
+            if (dynamic_count!=req.dynamic_count) return -1;
             vkCmdBindDescriptorSets(cs->cmd, static_cast<VkPipelineBindPoint>(req.pipeline_bind_point),
                                     lo->layout, req.first_set, req.set_count,
-                                    sets.empty() ? nullptr : sets.data(), 0, nullptr);
+                                    sets.data(), req.dynamic_count, req.offsets);
             return 0;
         }
         case Op::CmdCopyBufferToImage: {

@@ -45,6 +45,9 @@ struct Transfer {
     u32 op, src_layout, dst_layout, filter, value[4];
 };
 static_assert(sizeof(Transfer)==80);
+struct DescriptorBatch { u64 device, pool; u32 count, release; };
+struct DescriptorCopy { u64 device, src, dst; u32 sb, si, db, di, count, reserved; };
+static_assert(sizeof(DescriptorBatch)==24 && sizeof(DescriptorCopy)==48);
 struct SemCreate { u64 device, initial; u32 timeline, reserved; };
 struct SemValue { u64 device, semaphore, value; };
 struct SemWait { u64 device; u32 count, any; };

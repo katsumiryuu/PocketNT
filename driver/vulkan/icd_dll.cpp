@@ -72,6 +72,8 @@ namespace wire = pntvk::wire;
 using pntvk::u32;
 using pntvk::u64;
 
+struct TemplateEntry { u32 binding, element, count, type; size_t offset, stride; };
+static_assert(sizeof(TemplateEntry)==(sizeof(void*)==8 ? 32 : 24));
 struct DispatchableObject {
     uintptr_t loader_magic = kIcdMagic;
     u64 enabled = 0;
@@ -79,6 +81,7 @@ struct DispatchableObject {
     uint64_t remote_handle = 0;
     uint64_t owner_device = 0;  // owning logical device handle (for command buffers)
     uint32_t queue_family = 0;  // graphics/present queue family chosen at vkCreateDevice
+    std::unordered_map<u64,std::vector<TemplateEntry>> templates;
     DispatchableObject* queue = nullptr;  // of a device, once it is asked for
 };
 
@@ -2048,7 +2051,7 @@ void VKAPI_CALL pnt_vkDestroySampler(VkInstance device, uint64_t sampler, const 
 VkResult VKAPI_CALL pnt_vkCreateDescriptorSetLayout(VkInstance device, const VkDescriptorSetLayoutCreateInfoAbi* ci,
                                                     const void*, uint64_t* pLayout) {
     if (!device || !ci || !pLayout) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci->bindingCount > pntvk::kMaxDescriptorSetBindings || (ci->bindingCount && !ci->pBindings))
+    if (ci->pNext || ci->flags || ci->bindingCount > pntvk::kMaxDescriptorSetBindings || (ci->bindingCount && !ci->pBindings))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
@@ -2057,8 +2060,16 @@ VkResult VKAPI_CALL pnt_vkCreateDescriptorSetLayout(VkInstance device, const VkD
     req.device = dev->remote_handle;
     req.flags = ci->flags;
     req.binding_count = ci->bindingCount;
+    u32 used=0;
     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
-        if (ci->pBindings[i].pImmutableSamplers) return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto& b=ci->pBindings[i];
+        if (b.descriptorType>10) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (b.descriptorType<=1 && b.pImmutableSamplers && b.descriptorCount) {
+            if (b.descriptorCount>256-used) return VK_ERROR_FEATURE_NOT_PRESENT;
+            req.immutable[i]=used+1;
+            std::memcpy(req.samplers+used,b.pImmutableSamplers,b.descriptorCount*sizeof(u64));
+            used+=b.descriptorCount;
+        }
         req.bindings[i] = {ci->pBindings[i].binding, ci->pBindings[i].descriptorType,
                            ci->pBindings[i].descriptorCount, ci->pBindings[i].stageFlags};
     }
@@ -2079,7 +2090,7 @@ void VKAPI_CALL pnt_vkDestroyDescriptorSetLayout(VkInstance device, uint64_t lay
 VkResult VKAPI_CALL pnt_vkCreateDescriptorPool(VkInstance device, const VkDescriptorPoolCreateInfoAbi* ci,
                                                const void*, uint64_t* pPool) {
     if (!device || !ci || !pPool) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci->poolSizeCount > pntvk::kMaxDescriptorPoolSizes || (ci->poolSizeCount && !ci->pPoolSizes))
+    if (ci->pNext || (ci->flags & ~1u) || !ci->maxSets || ci->poolSizeCount > pntvk::kMaxDescriptorPoolSizes || (ci->poolSizeCount && !ci->pPoolSizes))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
@@ -2113,73 +2124,11 @@ VkResult VKAPI_CALL pnt_vkResetDescriptorPool(VkInstance device, uint64_t pool, 
     return c->reset_descriptor_pool(dev->remote_handle, pool, flags) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
-VkResult VKAPI_CALL pnt_vkAllocateDescriptorSets(VkInstance device, const VkDescriptorSetAllocateInfoAbi* ai,
-                                                 uint64_t* pDescriptorSets) {
-    if (!device || !ai || !pDescriptorSets || !ai->descriptorPool) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ai->descriptorSetCount && !ai->pSetLayouts) return VK_ERROR_INITIALIZATION_FAILED;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
-        pntvk::u64 h = 0;
-        if (!c->allocate_descriptor_set(dev->remote_handle, ai->descriptorPool, ai->pSetLayouts[i], h)) {
-            for (uint32_t j = 0; j < i; ++j)
-                (void)c->free_descriptor_set(dev->remote_handle, ai->descriptorPool, pDescriptorSets[j]);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        pDescriptorSets[i] = h;
-    }
-    return VK_SUCCESS;
-}
-
-VkResult VKAPI_CALL pnt_vkFreeDescriptorSets(VkInstance device, uint64_t pool, uint32_t count, const uint64_t* pSets) {
-    if (!device || !pool || (count && !pSets)) return VK_ERROR_INITIALIZATION_FAILED;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return VK_ERROR_DEVICE_LOST;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (pSets[i]) (void)c->free_descriptor_set(dev->remote_handle, pool, pSets[i]);
-    }
-    return VK_SUCCESS;
-}
-
-void VKAPI_CALL pnt_vkUpdateDescriptorSets(VkInstance device, uint32_t writeCount, const VkWriteDescriptorSetAbi* pWrites,
-                                           uint32_t, const void*) {
-    if (!device || !writeCount || !pWrites) return;
-    pntvk::IcdClient* c = get_client();
-    if (!c) return;
-    auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    for (uint32_t i = 0; i < writeCount; ++i) {
-        const auto& w = pWrites[i];
-        if (!w.dstSet || !w.descriptorCount) continue;
-        for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-            pntvk::UpdateDescriptorSetReq req{};
-            req.device = dev->remote_handle;
-            req.dst_set = w.dstSet;
-            req.dst_binding = w.dstBinding;
-            req.dst_array_element = w.dstArrayElement + k;
-            req.descriptor_type = w.descriptorType;
-            if (w.pBufferInfo) {
-                req.is_image = 0;
-                req.buffer = w.pBufferInfo[k].buffer;
-                req.offset = w.pBufferInfo[k].offset;
-                req.range = w.pBufferInfo[k].range;
-            } else if (w.pImageInfo) {
-                req.is_image = 1;
-                req.sampler = w.pImageInfo[k].sampler;
-                req.image_view = w.pImageInfo[k].imageView;
-                req.image_layout = w.pImageInfo[k].imageLayout;
-            } else {
-                continue;
-            }
-            (void)c->update_descriptor_set(req);
-        }
-    }
-}
+#include "descriptor_guest.inc"
 
 void VKAPI_CALL pnt_vkCmdBindDescriptorSets(VkInstance cmd, uint32_t pipelineBindPoint, uint64_t layout,
                                             uint32_t firstSet, uint32_t descriptorSetCount, const uint64_t* pDescriptorSets,
-                                            uint32_t, const uint32_t*) {
+                                            uint32_t offsetCount, const uint32_t* offsets) {
     if (!cmd || !layout || descriptorSetCount > pntvk::kMaxBoundDescriptorSets ||
         (descriptorSetCount && !pDescriptorSets))
         return;
@@ -2192,9 +2141,12 @@ void VKAPI_CALL pnt_vkCmdBindDescriptorSets(VkInstance cmd, uint32_t pipelineBin
     req.pipeline_layout = layout;
     req.pipeline_bind_point = pipelineBindPoint;
     req.first_set = firstSet;
+    if (offsetCount>256 || (offsetCount && !offsets)) { obj->recording_error=true; return; }
+    req.dynamic_count=offsetCount;
+    if (offsetCount) std::memcpy(req.offsets,offsets,offsetCount*sizeof(u32));
     req.set_count = descriptorSetCount;
     for (uint32_t i = 0; i < descriptorSetCount; ++i) req.sets[i] = pDescriptorSets[i];
-    (void)c->cmd_bind_descriptor_sets(req);
+    if (!c->cmd_bind_descriptor_sets(req)) obj->recording_error=true;
 }
 
 void VKAPI_CALL pnt_vkCmdCopyBufferToImage(VkInstance cmd, uint64_t srcBuffer, uint64_t dstImage,
@@ -2817,6 +2769,9 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
     if (!std::strcmp(name, "vkCmdResolveImage2") || !std::strcmp(name, "vkCmdResolveImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdResolveImage2);
     if (!std::strcmp(name, "vkCmdCopyBufferToImage2") || !std::strcmp(name, "vkCmdCopyBufferToImage2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyBufferToImage2);
     if (!std::strcmp(name, "vkCmdCopyImageToBuffer2") || !std::strcmp(name, "vkCmdCopyImageToBuffer2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdCopyImageToBuffer2);
+    if (!std::strcmp(name, "vkCreateDescriptorUpdateTemplate") || !std::strcmp(name, "vkCreateDescriptorUpdateTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateDescriptorUpdateTemplate);
+    if (!std::strcmp(name, "vkDestroyDescriptorUpdateTemplate") || !std::strcmp(name, "vkDestroyDescriptorUpdateTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyDescriptorUpdateTemplate);
+    if (!std::strcmp(name, "vkUpdateDescriptorSetWithTemplate") || !std::strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkUpdateDescriptorSetWithTemplate);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)
