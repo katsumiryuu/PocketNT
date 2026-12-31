@@ -17,7 +17,16 @@ for unit in tests/vulkan/daemon.cpp driver/vulkan/{daemon_loop,server_dispatch,i
     "${cxx[@]}" -c "$unit" -o "$obj"
     objects+=("$obj")
 done
-for test in vk_modern vk_rendering vk_resources; do
-    "${cxx[@]}" "${objects[@]}" "tests/guest/src/$test.cpp" -l:libvulkan.so.1 -o "$out/$test"
-    timeout 45 "$out/$test"
+for test in vk_objects vk_modern vk_rendering vk_resources; do
+    flags=()
+    if [[ "$test" == vk_objects ]]; then flags=(-Itests/vulkan/shim); fi
+    "${cxx[@]}" "${flags[@]}" "${objects[@]}" "tests/guest/src/$test.cpp" -l:libvulkan.so.1 -o "$out/$test"
+    runs=1
+    if [[ "$test" == vk_objects || "$test" == vk_modern ]]; then runs=${VK_STRESS_RUNS:-1}; fi
+    for ((i=0; i<runs; ++i)); do
+        timeout 45 "$out/$test" >"$out/$test.log" 2>&1 || { cat "$out/$test.log"; exit 1; }
+        echo '[exit 0]' >>"$out/$test.log"
+        diff -u "tests/guest/$test.expected" "$out/$test.log"
+    done
+    cat "$out/$test.log"
 done

@@ -31,6 +31,9 @@ static int call(const char* name, A... args) {
 }
 static void show(const char* what, int r) { std::printf("%s: %d\n", what, r); }
 
+#ifndef _WIN32
+using DWORD = unsigned;
+#endif
 static DWORD WINAPI other(void* device) {  // asks the daemon while the main thread waits
     Sleep(200);
     uint64_t f = 0;
@@ -42,6 +45,11 @@ static DWORD WINAPI other(void* device) {  // asks the daemon while the main thr
     return r == 0 && quick;
 }
 
+#ifndef _WIN32
+extern "C" void* test_lookup(const char*);
+int guest_test() {
+    g_proc=[](Handle,const char* name) { return reinterpret_cast<Fn>(test_lookup(name)); };
+#else
 int main() {
 #ifdef __x86_64__
     HMODULE icd = LoadLibraryW(L"pntvk64.dll");
@@ -49,6 +57,7 @@ int main() {
     HMODULE icd = LoadLibraryW(L"pntvk.dll");
 #endif
     g_proc = reinterpret_cast<decltype(g_proc)>(reinterpret_cast<void*>(GetProcAddress(icd, "vk_icdGetInstanceProcAddr")));
+#endif
     if (!g_proc) return std::puts("no pntvk.dll"), 1;
     Handle instance = nullptr, gpus[8] = {}, device = nullptr;
     uint32_t n = 8;
@@ -90,14 +99,24 @@ int main() {
     show("status", call("vkGetFenceStatus", device, fence[0]));
     show("status", call("vkGetFenceStatus", device, fence[1]));
     show("any of both", call("vkWaitForFences", device, 2u, fence, 0u, uint64_t{1000000000}));
+#ifdef _WIN32
     HANDLE t = CreateThread(nullptr, 0, other, device, 0, nullptr);
+#else
+    unsigned quick=0;
+    std::thread t([&]{ quick=other(device); });
+#endif
     const ULONGLONG start = GetTickCount64();
     show("both", call("vkWaitForFences", device, 2u, fence, 1u, uint64_t{1000000000}));
     const ULONGLONG took = GetTickCount64() - start;
     show("after a second", took >= 980 && took < 2000);
+#ifdef _WIN32
     DWORD quick = 0;
     WaitForSingleObject(t, INFINITE);
     GetExitCodeThread(t, &quick);
+    CloseHandle(t);
+#else
+    t.join();
+#endif
     show("another thread need not wait", static_cast<int>(quick));
     show("reset", call("vkResetFences", device, 1u, fence));
     show("status", call("vkGetFenceStatus", device, fence[0]));
@@ -118,4 +137,5 @@ int main() {
     show("device again", call("vkCreateDevice", gpus[0], nullptr, nullptr, &device));
     call("vkDestroyDevice", device, nullptr);
     call("vkDestroyInstance", instance, nullptr);
+    return 0;
 }
