@@ -383,8 +383,8 @@ int main() {
                                 p1.limits.maxViewports == 1u &&
                                 p1.limits.maxColorAttachments == 1u &&
                                 p1.limits.maxFragmentOutputAttachments == 1u &&
-                                p1.limits.maxVertexInputAttributes == 0u &&
-                                p1.limits.maxVertexInputBindings == 0u &&
+                                p1.limits.maxVertexInputAttributes == 16u &&
+                                p1.limits.maxVertexInputBindings == 16u &&
                                 p1.limits.sparseAddressSpaceSize == 0u &&
                                 p1.limits.maxBoundDescriptorSets >= 4u &&
                                 p1.limits.maxBoundDescriptorSets <= 8u &&

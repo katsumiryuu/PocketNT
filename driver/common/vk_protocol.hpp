@@ -485,6 +485,11 @@ struct CreateFramebufferReq {
 };
 static_assert(sizeof(CreateFramebufferReq) == 40);
 
+constexpr u32 kVertexSlots = 16;
+struct VertexBinding { u32 binding, stride, rate; };
+struct VertexAttribute { u32 location, binding, format, offset; };
+struct BlendTarget { u32 enabled, src, dst, op, src_alpha, dst_alpha, alpha_op, mask; };
+static_assert(sizeof(VertexBinding) == 12 && sizeof(VertexAttribute) == 16 && sizeof(BlendTarget) == 32);
 struct CreateGraphicsPipelineReq {
     u64 device;
     u64 render_pass;
@@ -498,10 +503,14 @@ struct CreateGraphicsPipelineReq {
     u32 cull_mode;
     u32 front_face;
     float line_width;
-    u32 color_write_mask;
-    u32 reserved;
+    u32 binding_count, attribute_count;
+    VertexBinding bindings[kVertexSlots];
+    VertexAttribute attributes[kVertexSlots];
+    BlendTarget blend;
+    float constants[4];
+    u32 dynamic_mask, reserved;
 };
-static_assert(sizeof(CreateGraphicsPipelineReq) == 104);
+static_assert(sizeof(CreateGraphicsPipelineReq) == 608);
 
 struct AllocateCmdBufReq {
     u64 device;

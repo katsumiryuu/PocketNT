@@ -11,6 +11,13 @@ if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
 fi
 cxx=( "${CXX:-g++}" -std=c++20 -O1 -g -pthread "${inc[@]}" )
 "${cxx[@]}" -D_WIN64 -Itests/vulkan/shim -c tests/vulkan/transport.cpp -o "$out/transport.o"
-"${cxx[@]}" tests/vulkan/daemon.cpp driver/vulkan/{daemon_loop,server_dispatch,icd_client,triangle}.cpp \
-    "$out/transport.o" tests/guest/src/vk_modern.cpp -l:libvulkan.so.1 -o "$out/vk_modern"
-timeout 45 "$out/vk_modern"
+objects=("$out/transport.o")
+for unit in tests/vulkan/daemon.cpp driver/vulkan/{daemon_loop,server_dispatch,icd_client,triangle}.cpp; do
+    obj="$out/$(basename "$unit" .cpp).o"
+    "${cxx[@]}" -c "$unit" -o "$obj"
+    objects+=("$obj")
+done
+for test in vk_modern vk_rendering; do
+    "${cxx[@]}" "${objects[@]}" "tests/guest/src/$test.cpp" -l:libvulkan.so.1 -o "$out/$test"
+    timeout 45 "$out/$test"
+done

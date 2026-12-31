@@ -1097,6 +1097,12 @@ struct VkPipelineColorBlendStateCreateInfoAbi {
     const VkPipelineColorBlendAttachmentStateAbi* pAttachments;
     float blendConstants[4];
 };
+struct DynamicAbi {
+    u32 type;
+    const void* next;
+    u32 flags, count;
+    const u32* states;
+};
 struct VkGraphicsPipelineCreateInfoAbi {
     uint32_t sType;
     const void* pNext;
@@ -1111,7 +1117,7 @@ struct VkGraphicsPipelineCreateInfoAbi {
     const VkPipelineMultisampleStateCreateInfoAbi* pMultisampleState;
     const void* pDepthStencilState;
     const VkPipelineColorBlendStateCreateInfoAbi* pColorBlendState;
-    const void* pDynamicState;
+    const DynamicAbi* pDynamicState;
     uint64_t layout;
     uint64_t renderPass;
     uint32_t subpass;
@@ -1240,22 +1246,41 @@ VkResult VKAPI_CALL pnt_vkCreateGraphicsPipelines(VkInstance device, uint64_t, u
     if (!device || !createInfoCount || !pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
     if (createInfoCount != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
     const auto& ci = pCreateInfos[0];
-    // What the daemon cannot do is refused, never left out. Depth and stencil do nothing without an attachment for them.
-    if (ci.stageCount != 2 || !ci.pStages || !ci.pInputAssemblyState || !ci.pViewportState || !ci.pRasterizationState ||
-        !ci.pMultisampleState || !ci.pColorBlendState || ci.pTessellationState || ci.pDynamicState || ci.subpass)
+    *pPipelines = 0;
+    if (ci.pNext || ci.flags || ci.stageCount != 2 || !ci.pStages || !ci.pInputAssemblyState ||
+        !ci.pViewportState || !ci.pRasterizationState || !ci.pMultisampleState || !ci.pColorBlendState ||
+        ci.pTessellationState || ci.subpass || !ci.renderPass)
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (ci.pVertexInputState &&
-        (ci.pVertexInputState->vertexBindingDescriptionCount != 0 || ci.pVertexInputState->vertexAttributeDescriptionCount != 0))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    pntvk::CreateGraphicsPipelineReq req{};
+    if (auto* d = ci.pDynamicState) {
+        if (d->type != 27 || d->next || d->flags || d->count > 2 || (d->count && !d->states))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        for (u32 i = 0; i < d->count; ++i) {
+            const auto state = d->states[i];
+            if (state > 1 || (req.dynamic_mask & (1u << state))) return VK_ERROR_FEATURE_NOT_PRESENT;
+            req.dynamic_mask |= 1u << state;
+        }
+    }
+    if (auto* v = ci.pVertexInputState) {
+        req.binding_count = v->vertexBindingDescriptionCount;
+        req.attribute_count = v->vertexAttributeDescriptionCount;
+        if (v->flags || v->pNext || req.binding_count > pntvk::kVertexSlots || req.attribute_count > pntvk::kVertexSlots ||
+            (req.binding_count && !v->pVertexBindingDescriptions) || (req.attribute_count && !v->pVertexAttributeDescriptions))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (req.binding_count) std::memcpy(req.bindings, v->pVertexBindingDescriptions, req.binding_count * sizeof(req.bindings[0]));
+        if (req.attribute_count) std::memcpy(req.attributes, v->pVertexAttributeDescriptions, req.attribute_count * sizeof(req.attributes[0]));
+    }
     const auto& views = *ci.pViewportState;
     const auto& raster = *ci.pRasterizationState;
     const auto& samples = *ci.pMultisampleState;
     const auto& blend = *ci.pColorBlendState;
-    if (views.viewportCount != 1 || !views.pViewports || views.scissorCount != 1 || !views.pScissors) return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (ci.pInputAssemblyState->primitiveRestartEnable || raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.polygonMode ||
+    if (views.viewportCount != 1 || views.scissorCount != 1 || views.pNext || views.flags ||
+        (!(req.dynamic_mask & 1) && !views.pViewports) || (!(req.dynamic_mask & 2) && !views.pScissors) ||
+        ci.pInputAssemblyState->primitiveRestartEnable || ci.pInputAssemblyState->pNext || ci.pInputAssemblyState->flags ||
+        raster.pNext || raster.flags || raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.polygonMode ||
         raster.depthBiasEnable || samples.rasterizationSamples != 1 || samples.sampleShadingEnable || samples.pSampleMask ||
-        samples.alphaToCoverageEnable || samples.alphaToOneEnable || blend.logicOpEnable || blend.attachmentCount != 1 ||
-        !blend.pAttachments || blend.pAttachments[0].blendEnable)
+        samples.pNext || samples.flags || samples.alphaToCoverageEnable || samples.alphaToOneEnable ||
+        blend.logicOpEnable || blend.flags || blend.pNext || blend.attachmentCount != 1 || !blend.pAttachments)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     uint64_t vert = 0, frag = 0;
     for (uint32_t i = 0; i < 2; ++i) {
@@ -1267,13 +1292,25 @@ VkResult VKAPI_CALL pnt_vkCreateGraphicsPipelines(VkInstance device, uint64_t, u
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* dev = reinterpret_cast<DispatchableObject*>(device);
-    const auto& vp = views.pViewports[0];
-    const auto& sc = views.pScissors[0];
-    pntvk::CreateGraphicsPipelineReq req{dev->remote_handle, ci.renderPass, ci.layout, vert, frag,
-                                         {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth},
-                                         sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
-                                         ci.pInputAssemblyState->topology, raster.cullMode, raster.frontFace, raster.lineWidth,
-                                         blend.pAttachments[0].colorWriteMask, 0};
+    req.device = dev->remote_handle;
+    req.render_pass = ci.renderPass;
+    req.layout = ci.layout;
+    req.vert_shader = vert;
+    req.frag_shader = frag;
+    if (!(req.dynamic_mask & 1)) std::memcpy(req.viewport, views.pViewports, sizeof(req.viewport));
+    if (!(req.dynamic_mask & 2)) {
+        const auto& sc = *views.pScissors;
+        req.scissor_x = sc.offset.x;
+        req.scissor_y = sc.offset.y;
+        req.scissor_width = sc.extent.width;
+        req.scissor_height = sc.extent.height;
+    }
+    req.topology = ci.pInputAssemblyState->topology;
+    req.cull_mode = raster.cullMode;
+    req.front_face = raster.frontFace;
+    req.line_width = raster.lineWidth;
+    std::memcpy(&req.blend, blend.pAttachments, sizeof(req.blend));
+    std::memcpy(req.constants, blend.blendConstants, sizeof(req.constants));
     pntvk::u64 h = 0;
     if (!c->create_graphics_pipeline(req, h)) return VK_ERROR_INITIALIZATION_FAILED;
     pPipelines[0] = h;
@@ -1433,12 +1470,17 @@ struct VkBufferCopyAbi { VkDeviceSize srcOffset, dstOffset, size; };
 
 void VKAPI_CALL pnt_vkCmdBindVertexBuffers(VkInstance cmd, uint32_t firstBinding, uint32_t bindingCount,
                                            const uint64_t* pBuffers, const VkDeviceSize* pOffsets) {
-    if (!cmd || !bindingCount || !pBuffers || !pOffsets) return;
+    if (!cmd) return;
+    if (!bindingCount || bindingCount > pntvk::kVertexSlots || firstBinding > pntvk::kVertexSlots - bindingCount ||
+        !pBuffers || !pOffsets) {
+        static_cast<DispatchableObject*>(cmd)->recording_error = true;
+        return;
+    }
     if (pntvk::IcdClient* c = get_client()) {
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
         for (uint32_t i = 0; i < bindingCount; ++i) {
             pntvk::CmdBindVertexBufferReq req{obj->owner_device, obj->remote_handle, pBuffers[i], pOffsets[i], firstBinding + i, 0};
-            (void)c->cmd_bind_vertex_buffer(req);
+            if (!c->cmd_bind_vertex_buffer(req)) obj->recording_error = true;
         }
     }
 }
@@ -1471,7 +1513,7 @@ void VKAPI_CALL pnt_vkCmdSetViewport(VkInstance cmd, uint32_t firstViewport, uin
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
         const auto& v = pViewports[0];
         pntvk::CmdSetViewportReq req{obj->owner_device, obj->remote_handle, v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
-        (void)c->cmd_set_viewport(req);
+        if (!c->cmd_set_viewport(req)) obj->recording_error = true;
     }
 }
 
@@ -1481,7 +1523,7 @@ void VKAPI_CALL pnt_vkCmdSetScissor(VkInstance cmd, uint32_t firstScissor, uint3
         auto* obj = reinterpret_cast<DispatchableObject*>(cmd);
         const auto& s = pScissors[0];
         pntvk::CmdSetScissorReq req{obj->owner_device, obj->remote_handle, s.offset.x, s.offset.y, s.extent.width, s.extent.height};
-        (void)c->cmd_set_scissor(req);
+        if (!c->cmd_set_scissor(req)) obj->recording_error = true;
     }
 }
 

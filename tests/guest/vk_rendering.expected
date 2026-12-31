@@ -1,0 +1,3 @@
+layout, stage and vertex guards: ok
+legacy vertex, push, dynamic scissor and blend pixels: ok
+[exit 0]

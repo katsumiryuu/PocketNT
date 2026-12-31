@@ -63,6 +63,8 @@ struct PhysicalDeviceState {
 };
 
 struct LogicalDeviceState {
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    VkPhysicalDeviceLimits limits{};
     VkDevice device = VK_NULL_HANDLE;
     u64 enabled = 0;
     u32 timestamp_bits = 0;
@@ -612,8 +614,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->exposed_limits.maxPushConstantsSize = std::min(kPushBytes, st->props.limits.maxPushConstantsSize);
             st->exposed_limits.maxBoundDescriptorSets =
                 std::min<u32>(st->exposed_limits.maxBoundDescriptorSets, kMaxPipelineDescriptorSetLayouts);
-            st->exposed_limits.maxVertexInputAttributes = 0;
-            st->exposed_limits.maxVertexInputBindings = 0;
+            st->exposed_limits.maxVertexInputAttributes = std::min(kVertexSlots, st->props.limits.maxVertexInputAttributes);
+            st->exposed_limits.maxVertexInputBindings = std::min(kVertexSlots, st->props.limits.maxVertexInputBindings);
             st->exposed_limits.maxViewports = 1;
             st->exposed_limits.maxColorAttachments = 1;
             st->exposed_limits.maxFragmentOutputAttachments = 1;
@@ -1055,6 +1057,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->device = dev;
             st->queue_family = qfam;
             st->enabled = enabled;
+            st->limits = pd->exposed_limits;
+            st->gpu = pd->device;
             st->timestamp_bits = pd->timestamp_bits(qfam);
             st->precise = enabled_features.occlusionQueryPrecise;
             st->statistics = enabled_features.pipelineStatisticsQuery;
@@ -1737,6 +1741,35 @@ struct VulkanDaemon final : ControlHandler, Backend {
             stages[1].module = fsh->module;
             stages[1].pName = "main";
             VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            auto dev = devices.get(req.device);
+            if (!dev || req.binding_count > dev->limits.maxVertexInputBindings ||
+                req.attribute_count > dev->limits.maxVertexInputAttributes || req.dynamic_mask & ~3u ||
+                req.topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return -1;
+            VkVertexInputBindingDescription bindings[kVertexSlots]{};
+            VkVertexInputAttributeDescription attrs[kVertexSlots]{};
+            u32 bound = 0, used = 0;
+            for (u32 i = 0; i < req.binding_count; ++i) {
+                const auto& b = req.bindings[i];
+                if (b.binding >= kVertexSlots || b.stride > dev->limits.maxVertexInputBindingStride ||
+                    b.rate > 1 || (bound & (1u << b.binding))) return -1;
+                bound |= 1u << b.binding;
+                bindings[i] = {b.binding, b.stride, VkVertexInputRate(b.rate)};
+            }
+            for (u32 i = 0; i < req.attribute_count; ++i) {
+                const auto& a = req.attributes[i];
+                if (a.location >= kVertexSlots || a.binding >= kVertexSlots || !(bound & (1u << a.binding)) ||
+                    (used & (1u << a.location)) || a.offset > dev->limits.maxVertexInputAttributeOffset ||
+                    !a.format || a.format > VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return -1;
+                VkFormatProperties props{};
+                vkGetPhysicalDeviceFormatProperties(dev->gpu, VkFormat(a.format), &props);
+                if (!(props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) return -1;
+                used |= 1u << a.location;
+                attrs[i] = {a.location, a.binding, VkFormat(a.format), a.offset};
+            }
+            vis.vertexBindingDescriptionCount = req.binding_count;
+            vis.pVertexBindingDescriptions = bindings;
+            vis.vertexAttributeDescriptionCount = req.attribute_count;
+            vis.pVertexAttributeDescriptions = attrs;
             VkPipelineInputAssemblyStateCreateInfo ias{};
             ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
             ias.topology = static_cast<VkPrimitiveTopology>(req.topology);
@@ -1758,13 +1791,28 @@ struct VulkanDaemon final : ControlHandler, Backend {
             ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
             ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
             VkPipelineColorBlendAttachmentState cba{};
-            cba.colorWriteMask = req.color_write_mask;
+            const auto& b = req.blend;
+            if (b.mask & ~15u) return -1;
+            cba.colorWriteMask = b.mask;
+            if (b.enabled) {
+                if (b.src > 14 || b.dst > 14 || b.src_alpha > 14 || b.dst_alpha > 14 || b.op > 4 || b.alpha_op > 4)
+                    return -1;
+                cba = {VK_TRUE, VkBlendFactor(b.src), VkBlendFactor(b.dst), VkBlendOp(b.op),
+                       VkBlendFactor(b.src_alpha), VkBlendFactor(b.dst_alpha), VkBlendOp(b.alpha_op), b.mask};
+            }
             VkPipelineColorBlendStateCreateInfo cb{};
             cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
             cb.attachmentCount = 1;
             cb.pAttachments = &cba;
             VkGraphicsPipelineCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            std::memcpy(cb.blendConstants, req.constants, sizeof(req.constants));
+            VkDynamicState states[2]{};
+            VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            if (req.dynamic_mask & 1) states[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_VIEWPORT;
+            if (req.dynamic_mask & 2) states[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_SCISSOR;
+            dyn.pDynamicStates = states;
+            pci.pDynamicState = req.dynamic_mask ? &dyn : nullptr;
             pci.stageCount = 2;
             pci.pStages = stages;
             pci.pVertexInputState = &vis;
@@ -2070,6 +2118,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.cmd);
             auto buf = buffers.get(req.buffer);
             if (!cs || !buf || cs->owner_device != req.device || buf->owner_device != req.device) return -1;
+            if (req.binding >= kVertexSlots || !(buf->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || req.offset >= buf->size)
+                return -1;
             const VkDeviceSize off = req.offset;
             vkCmdBindVertexBuffers(cs->cmd, req.binding, 1, &buf->buffer, &off);
             return 0;

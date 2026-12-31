@@ -189,6 +189,7 @@ int main() {
     show("pipeline", call("vkCreateGraphicsPipelines", g_device, H{0}, 1u, &pi, nullptr, &pipeline));
     one.on = 1;
     show("pipeline that blends", call("vkCreateGraphicsPipelines", g_device, H{0}, 1u, &pi, nullptr, &none));
+    if (none) call("vkDestroyPipeline", g_device, none, nullptr);
 
     PoolInfo pool_info{39, nullptr, 2, 0};
     call("vkCreateCommandPool", g_device, &pool_info, nullptr, &pool);
