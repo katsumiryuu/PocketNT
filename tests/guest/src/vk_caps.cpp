@@ -409,7 +409,7 @@ int main() {
     uint32_t gfx_q = 0xFFFFFFFFu;
     bool queues_audited = qn_get > 0;
     for (uint32_t i = 0; i < qn_get; ++i) {
-        if ((qfs[i].qf.flags & ~0x5u) != 0 || qfs[i].qf.count != 1u || (qfs[i].qf.ts_bits &&
+        if ((qfs[i].qf.flags & ~0x7u) || ((qfs[i].qf.flags & 2u) && !(qfs[i].qf.flags & 1u)) != 0 || qfs[i].qf.count != 1u || (qfs[i].qf.ts_bits &&
             (!(qfs[i].qf.flags & 1u) || qfs[i].qf.ts_bits < 36u || qfs[i].qf.ts_bits > 64u || p1.limits.timestampPeriod <= 0))) queues_audited = false;
         if ((qfs[i].qf.flags & 1u) && qfs[i].qf.count > 0 && gfx_q == 0xFFFFFFFFu) gfx_q = i;
     }

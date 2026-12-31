@@ -32,6 +32,13 @@ struct Reader {
     }
 };
 
+enum ComputeOp : u32 { PipelineCreate, Dispatch, Indirect, ViewCreate, ViewDestroy };
+struct Compute {
+    u64 device, object, resource, offset, range;
+    u32 op, x, y, z;
+};
+struct SpecEntry { u32 id, offset, size; };
+static_assert(sizeof(Compute)==56 && sizeof(SpecEntry)==12);
 struct SemCreate { u64 device, initial; u32 timeline, reserved; };
 struct SemValue { u64 device, semaphore, value; };
 struct SemWait { u64 device; u32 count, any; };

@@ -63,6 +63,7 @@ struct PhysicalDeviceState {
 };
 
 struct LogicalDeviceState {
+    bool compute = false;
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkPhysicalDeviceLimits limits{};
     VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
@@ -340,6 +341,7 @@ struct PipelineLayoutState {
 };
 
 struct PipelineState {
+    bool compute = false;
     RenderingFormats formats{};
     bool dynamic = false;
     u64 owner_device = 0;
@@ -364,6 +366,7 @@ struct CommandBufferState {
     u64 active_rp = 0;
     bool dynamic = false;
     RenderingFormats rendering{};
+    bool compute_bound = false;
     bool recording = false, bound = false, bound_dynamic = false;
     RenderingFormats pipeline_formats{};
     bool compatible() const {
@@ -736,6 +739,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
 
 #include "submit_host.inc"
 #include "rendering_host.inc"
+#include "compute_host.inc"
 #include "query_host.inc"
 #include "dependency_host.inc"
 
@@ -843,8 +847,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             out.resize(count * sizeof(QueueFamilyPropsPayload));
             for (size_t i = 0; i < count; ++i) {
                 QueueFamilyPropsPayload p{};
-                // Expose only queue capabilities supported end-to-end by pntvk (no compute/sparse/protected).
+                // Only graphics families can be selected by this single-queue bridge.
                 p.queue_flags = st->queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT);
+                if (p.queue_flags & VK_QUEUE_GRAPHICS_BIT) p.queue_flags |= st->queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT;
                 p.queue_count = std::min<u32>(st->queues[i].queueCount, 1u);
                 p.timestamp_valid_bits = st->timestamp_bits(i);
                 p.min_image_transfer_granularity[0] = st->queues[i].minImageTransferGranularity.width;
@@ -1087,6 +1092,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->enabled = enabled;
             st->limits = pd->exposed_limits;
             st->gpu = pd->device;
+            st->compute = pd->queues[qfam].queueFlags & VK_QUEUE_COMPUTE_BIT;
             if (enabled & kRendering) {
                 VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &st->resolve};
                 vkGetPhysicalDeviceProperties2(pd->device, &props);
@@ -1159,6 +1165,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 for (auto& rp : render_passes.take_if(owned)) vkDestroyRenderPass(rp->device, rp->rp, nullptr);
                 for (auto& iv : image_views.take_if(owned)) vkDestroyImageView(iv->device, iv->view, nullptr);
                 for (auto& im : images.take_if(owned)) vkDestroyImage(im->device, im->image, nullptr);
+                for (auto& v : buffer_views.take_if(owned)) vkDestroyBufferView(st->device, v->view, nullptr);
                 for (auto& b : buffers.take_if(owned)) vkDestroyBuffer(b->device, b->buffer, nullptr);
                 for (auto& sh : shaders.take_if(owned)) vkDestroyShaderModule(sh->device, sh->module, nullptr);
                 for (auto& e : events.take_if(owned)) vkDestroyEvent(st->device, e->event, nullptr);
@@ -1939,6 +1946,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->active_fb = 0;
             st->active_rp = 0;
             st->dynamic = false;
+            st->compute_bound = false;
             st->recording = true;
             st->bound = st->bound_dynamic = false;
             st->pending_layouts.clear();
@@ -1956,6 +1964,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->recording = false;
             return vkEndCommandBuffer(st->cmd) == VK_SUCCESS ? 0 : -1;
         }
+        case Op::Compute: return compute_command({in, in_size}, out);
         case Op::CmdDynamicState: {
             if (in_size != sizeof(DynamicReq)) return -1;
             DynamicReq q{};
@@ -2026,6 +2035,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto cs = command_buffers.get(req.cmd);
             auto pl = pipelines.get(req.pipeline);
             if (!cs || !pl || cs->owner_device != req.device || pl->owner_device != req.device) return -1;
+            if (!cs->recording || req.bind_point != u32(pl->compute)) return -1;
+            if (pl->compute) cs->compute_bound = true;
             if (req.bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                 cs->bound = true;
                 cs->bound_dynamic = pl->dynamic;

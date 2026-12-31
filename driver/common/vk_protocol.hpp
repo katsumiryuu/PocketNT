@@ -16,7 +16,7 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
 
-constexpr u32 kProtocolVersion = 7;  // graphics pipeline and push constants
+constexpr u32 kProtocolVersion = 8;  // compute, transfers and descriptors
 constexpr u32 kHeaderBytes = 4096;
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
@@ -222,6 +222,7 @@ enum class Op : u32 {
     CmdPushConstants = 103,
     CmdBeginRendering = 104,
     CmdEndRendering = 105,
+    Compute = 107,
     CmdDynamicState = 106,
 };
 
@@ -1031,6 +1032,7 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::SubmitBatch:
     case Op::Dependency:
     case Op::Event:
+    case Op::Compute:
     case Op::CmdDynamicState:
     case Op::CmdBeginRendering:
     case Op::CmdEndRendering:

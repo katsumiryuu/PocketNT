@@ -1615,6 +1615,7 @@ void VKAPI_CALL pnt_vkUnmapMemory(VkInstance device, uint64_t memory) {
 
 #include "submit_guest.inc"
 #include "rendering_guest.inc"
+#include "compute_guest.inc"
 
 void VKAPI_CALL pnt_vkCmdPushConstants(void* cmd, u64 layout, u32 stages, u32 offset, u32 size, const void* data) {
     auto* c = static_cast<DispatchableObject*>(cmd);
@@ -2796,6 +2797,11 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetStencilCompareMask);
     if (!std::strcmp(name, "vkCmdSetStencilWriteMask"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdSetStencilWriteMask);
+    if (!std::strcmp(name, "vkCreateComputePipelines")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateComputePipelines);
+    if (!std::strcmp(name, "vkCmdDispatch")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatch);
+    if (!std::strcmp(name, "vkCmdDispatchIndirect")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdDispatchIndirect);
+    if (!std::strcmp(name, "vkCreateBufferView")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateBufferView);
+    if (!std::strcmp(name, "vkDestroyBufferView")) return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkDestroyBufferView);
     if (!std::strcmp(name, "vkCmdPushConstants"))
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCmdPushConstants);
     if (std::strcmp(name, "vkCmdSetViewport") == 0)
